@@ -1,0 +1,224 @@
+# Spec: OTA firmware updates — GitHub-built, socket-served
+
+**Status:** Draft — not started
+**Date:** 2026-11-28
+**Branch:** `feat/ota`
+**Extends:** [spec.md](spec.md) (push architecture; the single newline-JSON
+contract; user stories 20–22: versioned contract, thin socket client,
+**no TLS/bucketing/NVS code paths on the board**)
+**Coordinate with:** [spec-settings-tab.md](spec-settings-tab.md)
+(header budget — the OTA transfer indicator lives in the header),
+[spec-history-tab.md](spec-history-tab.md) (contract stays additive `"v": 1`)
+
+---
+
+## Problem Statement
+
+Every firmware change today means walking a laptop to the board, plugging in
+USB-C, and flashing with the toolchain. The user cannot update the device
+without physical access and a dev machine.
+
+The user wants the device to download and install its own firmware. The hard
+constraints come from how this repo was born: the board is a pure renderer
+whose radio-quiet profile (a ~1 s Wi-Fi connect plus millisecond LAN socket
+receives) is what keeps the 7" RGB panel rendering cleanly — the ghosting
+investigation established that uncontrollable radio bursts corrupt the panel,
+and the rearchitecture removed the board's TLS/DNS/polling paths to fix it.
+An OTA mechanism must deliver megabytes over that same radio **without
+reintroducing the ghosting** and without regressing the pure-renderer
+architecture.
+
+## Solution
+
+Firmware is built by CI and hosted on GitHub; the board's own push server
+delivers it over the socket it already has.
+
+On a tagged release, CI builds the PlatformIO firmware and attaches the binary
+to a GitHub Release. The Rust push server — which can do TLS freely, on the
+wired side of the radio — fetches the release, verifies its SHA-256, and caches
+it locally. When a board connects and reports (in a new hello line) a build
+older than the cached release, the server streams the image to the board as
+paced base64 chunks riding the existing newline-delimited JSON line protocol,
+interleaved with the normal 1 s screen-state pushes — the dashboard stays
+live throughout.
+
+The board writes chunks to the inactive OTA slot (the existing 16 MB flash
+layout already provides dual 6.25 MB app slots), verifies the image hash, and
+reboots itself into the new build. The new image boots in pending-verify
+state; once it has linked to the server and received a sustained clean push
+stream, it marks itself valid. A new image that cannot do that is rolled back
+to the previous slot by the bootloader on the next reset — a bad or
+interrupted update can never brick the board. The board gains no TLS, no DNS,
+no GitHub access, and no NVS; its only new network behavior is transmitting a
+hello line on the socket it already holds.
+
+## User Stories
+
+1. As a homeowner, I want the dashboard to update its own firmware, so that no laptop or USB cable is ever needed at the device.
+2. As a homeowner, I want the dashboard to keep rendering normally (no tearing or ghost rows) while a firmware download is in progress, so that updates don't reintroduce the display corruption this project was built to eliminate.
+3. As a homeowner, I want a failed or interrupted update to leave the board running its previous firmware, so that a flaky network or bad image never takes the dashboard down.
+4. As a homeowner, I want a bad new firmware to be automatically rolled back to the previous working version, so that the board heals itself without my intervention.
+5. As a homeowner, I want a brief on-screen indication while an update is downloading and just before the update reboot, so that the reboot isn't a surprise.
+6. As a homeowner, I want a power blip during or right after an update to leave me with a working dashboard, so that updates are safe against outages.
+7. As an operator, I want firmware built reproducibly by CI on every tagged release, so that I never need a local toolchain to produce a flashable image.
+8. As an operator, I want releases hosted on GitHub as the single source of truth for firmware versions, so that version history is public and durable.
+9. As an operator, I want the server to download and verify (SHA-256) the release binary once and cache it locally, so that reconnecting boards don't re-fetch from GitHub and boards are only ever offered verified images.
+10. As an operator, I want to configure whether updates are offered automatically or logged only, so that I control when the device changes its own firmware.
+11. As an operator, I want the board's Wi-Fi and server credentials injected into CI as repository secrets, so that the released binary carries working credentials without secrets ever being committed.
+12. As an operator, I want update progress, completion, and failures visible in the server log, so that I can see what the device did without standing next to it.
+13. As an operator, I want the server to stop re-offering a version the board has rejected (with backoff), so that a poison image can't create an offer/flash/reject loop.
+14. As an operator, I want a mid-transfer disconnect to resume from the received offset within the same board session, so that flaky LAN links don't restart multi-minute transfers from byte zero.
+15. As a developer, I want every build to embed a release identity (tag + git SHA) that the board reports on connect, so that version comparison is exact — no semver parsing anywhere.
+16. As a developer, I want OTA messages to be additive, versioned extensions of the existing `"v": 1` line contract, so that older boards (which never transmit a hello) are simply never offered an update and existing screen-state behavior is untouched.
+17. As a developer, I want the board to gain no TLS, DNS, GitHub, or NVS code paths for updates, so that the radio-quiet pure-renderer guarantees (spec.md story 22) cannot regress.
+18. As a developer, I want firmware bytes carried as base64 chunks inside the existing JSON line format, so that the board's byte-wise line parser stays untouched and the protocol has exactly one wire format.
+19. As a developer, I want the server's update decisions (version compare, offer gating, chunk scheduling, resume, reject backoff) in a pure, transport-injected server module, so that they are unit-tested without hardware, the GitHub API, or a socket.
+20. As a developer, I want the board's OTA receiver to be a pure state machine with the flash-writer and reboot behind an injected interface, so that it is host-tested in a native Unity harness (reviving the retired bucket-logic harness pattern).
+21. As a developer, I want transfer pacing (chunk size and ack window) tunable from the server config, so that the radio duty cycle can be tuned against the ghosting threshold without reflashing the board.
+22. As a developer, I want the board to reboot only after a complete, hash-verified image, so that a truncated or corrupted transfer never causes a reboot.
+23. As a developer, I want the new image to mark itself valid only after linking to the server and receiving a sustained clean push stream, so that rollback semantics have a real self-test behind them.
+24. As a developer, I want the 1 s screen-state pushes to continue interleaved with OTA chunks on the same socket, so that the dashboard contract holds during an update and no second connection exists.
+25. As a developer, I want update state kept in RAM only on the board, so that the no-NVS invariant stays intact (a reboot mid-transfer restarts from byte zero next session).
+
+## Implementation Decisions
+
+- **Partition table: unchanged.** The board's existing 16 MB layout already
+  provides `otadata` plus two 6.25 MB OTA app slots — no partition change, no
+  erase-flash, and boards running the current push firmware can receive their
+  first OTA update immediately.
+- **Rollback: available in the prebuilt bootloader.** The Arduino core's
+  prebuilt bootloader for this board's flash mode ships with app rollback
+  enabled (verified against the installed core, 2026-11-28). A newly flashed
+  OTA image boots in pending-verify state; the app commits it via the
+  mark-valid call; an unvalidated image is rolled back to the previous slot on
+  the next reset.
+- **Who fetches what:** CI (GitHub Actions) builds on tag and attaches the
+  binary to the GitHub Release. The server fetches/verifies/caches it. The
+  board only ever sees its own push socket. The board pulling from GitHub
+  directly was considered and **rejected** — it would require TLS + CA bundle
+  + DNS + redirect handling on the radio side, precisely the code class the
+  rearchitecture removed.
+- **Wire format: base64 chunks in JSON lines.** ~2 KB binary chunks so a
+  chunk line (base64 + framing) fits the board's existing 4096-byte line
+  buffer. No binary mode switch exists; the +33% bytes are irrelevant on a
+  deliberately paced LAN transfer where airtime is dominated by pacing, not
+  payload.
+- **The socket becomes bidirectional** — the board's first-ever transmit is
+  a hello line sent immediately after connect. The server treats a
+  connection that sends no hello within a grace window as a legacy board and
+  never offers it an update.
+
+  Wire shapes (decision sketch of the contract extension):
+
+  ```
+  board → server:  {"v":1,"hello":{"fw":"<tag-gsha>","ota_resume":{"fw":"<tag-gsha>","offset":N}}}
+  server → board: {"v":1,"ota":{"op":"offer","fw":"<tag-gsha>","size":N,"sha256":"<hex>"}}
+  server → board: {"v":1,"ota":{"op":"chunk","offset":N,"b64":"..."}}
+  server → board: {"v":1,"ota":{"op":"complete"}}
+  board → server: {"v":1,"ota_ack":{"offset":N}}
+  board → server: {"v":1,"ota_status":{"result":"accepted|rejected|done","detail":"..."}}
+  ```
+
+- **Flow control / pacing:** the server keeps a small window of chunks in
+  flight and sends more only as acks arrive; window size and chunk size come
+  from server config. This puts radio duty under server control — the same
+  machine that owns the ghosting budget.
+- **Self-validation policy:** the new image marks itself valid only after the
+  push socket is linked **and** a sustained clean stream has been received
+  (on the order of a minute). An image that can't link stays in
+  pending-verify; the next power cycle rolls back automatically.
+- **Reject handling:** a board's `rejected` status (e.g. hash mismatch, slot
+  error) puts the version on a server-side backoff list so the same image
+  isn't immediately re-offered.
+- **Reboot is device-initiated only**, after full verification; the server
+  never issues a reboot command.
+- **Gating config:** a new OTA section in the server config — enabled, auto
+  (offer automatically when a board reports an older build; default, since
+  hands-off updates are the point) or log-only.
+- **Server module structure:** a new pure module owns update decision logic
+  (version compare, gating, chunk scheduling, resume, backoff) with all I/O
+  (GitHub fetch, socket writes) injected; the release cache lands next to the
+  existing SQLite data directory.
+- **CI secrets:** the firmware's `secrets.h` (Wi-Fi + server address) is
+  generated in CI from repository secrets at build time; it is never committed.
+- **Board UI:** a minimal header indicator during transfer and a reboot
+  notice just before restart — reuses the header/pill patterns; no new tab,
+  no new screen.
+- **Exact-match versioning:** the board reports its embedded build identity;
+  the server compares strings. No ordering logic, no semver.
+
+## Testing Decisions
+
+**What makes a good test**: external behavior only — feed inputs a peer
+would send, assert the lines/state a peer would observe. No tests reach into
+module internals, no test touches hardware.
+
+**Seams** (confirmed with the user 2026-11-28):
+
+1. **The push contract, extended** — the existing single seam. OTA lines are
+   additive to `"v": 1`; both sides must tolerate unknown fields, and a
+   hello-less connection must behave exactly like today.
+2. **Server: pure OTA decision module** — prior art is the pure bucket
+   accumulator (the repo's canonical "host-testable pure module"). All
+   decision logic is transport-injected and tested with plain `cargo test`:
+   version compare, offer/decline (including hello-less legacy boards),
+   chunk scheduling under an ack window, resume-from-offset, reject backoff,
+   complete/abort transitions, and gating (auto vs log-only).
+3. **Board: pure OTA receiver state machine** — the flash writer, hash
+   verify, mark-valid, and reboot live behind an injected interface; the
+   state machine compiles for the host. Prior art is the retired native
+   Unity harness that once tested the bucket logic (`pio test -e native`).
+   Cases: in-order chunk writes, hash mismatch → reject + no reboot,
+   offset reporting after in-session reconnect, complete → verify → reboot
+   request only on success, pending-verify → mark-valid transition.
+
+**Integration tests**: the existing socket integration test is extended with
+a fake board: connect + hello, offer/chunk/ack exchange, assert the exact
+line sequence, assert screen-state lines continue interleaved during the
+transfer, and assert a legacy (silent) connection receives zero OTA lines.
+
+**Device verification (manual, not unit tests)** — same discipline as the
+history tab's device-verified flow:
+- Pacing vs ghosting: run the panel-glitch watcher tools during a real
+  transfer; tune chunk size/window until a full download is clean. This is
+  the gate for enabling auto mode.
+- Rollback drill: install a deliberately broken image via OTA and confirm the
+  board rolls back to the previous slot.
+- Update-over-live-stream: confirm the dashboard keeps rendering through a
+  complete update.
+
+## Out of Scope
+
+- The board pulling from GitHub (or anywhere else) directly — rejected by
+  design.
+- TLS or authentication on the LAN push socket (trusted LAN, unchanged).
+- Signed images, Secure Boot v2, flash encryption, and the anti-rollback
+  eFuse security counter — a future hardening spec.
+- Delta or compressed update images (full binary, base64).
+- Multiple boards, staged rollouts, or update scheduling (e.g. only at
+  night) — pacing is the safety mechanism, not the clock.
+- NVS persistence of OTA state on the board (RAM-only, by design).
+- A settings-tab UI for OTA — the server config file is the control surface.
+- Semver or ordered version comparison — exact string match only.
+- Building anything other than the board firmware in CI.
+
+## Further Notes
+
+- **Radio budget** (spec.md Further Notes applies verbatim): the board's
+  airtime stays "connect + receives on one LAN socket" — an OTA transfer is
+  just a long, paced run of the same millisecond receives already proven
+  clean. The pacing experiment, not the payload size, is the open risk.
+- **Why the socket and not a URL pull**: user story 22 of spec.md bans TLS
+  code paths on the board; a GitHub pull needs a TLS client + CA bundle +
+  redirect handling on the radio side. Streaming through the server also
+  keeps chunk cadence under the server's control — the same machine that
+  owns the ghosting budget — and keeps all decision logic in testable Rust.
+- **Bootloader rollback was verified enabled** in the installed Arduino
+  core's prebuilt bootloader for this board's flash mode (`qio_opi`) on
+  2026-11-28 — no bootloader rebuild is needed for this feature.
+- **CI secrets caveat**: credentials baked into a release binary live in
+  GitHub Actions; keep them out of build logs, and remember the release
+  artifact is only as private as the repo.
+- **First-session update**: the very first OTA offering will arrive over a
+  manually-flashed build — the manual flash workflow (`just fw-flash`) is
+  not retired, just demoted to the bootstrap/failure path.
