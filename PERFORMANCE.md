@@ -185,7 +185,13 @@ core-0 unchanged (~97% IDLE). Success criterion "≥50% IDLE on the LVGL
 core" — met with margin. One honest gap: no automated visual check ran
 (glitch_watch needs the stripped SNAPSHOT/LVSNAP commands, absent from
 this build) — risk is near nil since Step 1 only *reduces* write
-traffic into the scan path, but eyeball the panel when convenient.
+traffic into the scan path. [Closed 2026-11-21: the ghost-recurrence concern
+this gap pointed at is root-caused and fixed same-day — the idle-class
+artifact was the esp_lcd bounce-buffer desync bug
+(espressif/esp-idf#19070), fixed via `patches/esp_lcd_19070.patch`
+(see `patches/README.md` and GHOSTING_INVESTIGATION §10). The bug lives
+below the framebuffer, so Step 1's write-traffic reduction could not
+have touched it.] 
 
 **Decision (judgment call, recorded 2026-11-21): do NOT proceed to
 Step 2 now.** Nothing starves; renders sit at the app's true 1 Hz

@@ -1,6 +1,10 @@
 # Migrate to Pure ESP-IDF
 
-**Status:** Draft plan — not started
+**Status:** Draft plan — **reason #1 below is resolved separately:** the
+#19070 esp_lcd ghosting fix landed the PlatformIO way on 2026-11-21
+(Docker-rebuilt `libesp_lcd.a` swap, `patches/README.md`) — the migration
+is therefore no longer *required* for the driver fix; revisit only if
+source-level control remains otherwise attractive.
 **Date:** 2026-11-20
 **Scope:** Remove the Arduino core + PlatformIO dependencies and rebuild the Waveshare ESP32-S3-Touch-LCD-7 firmware directly on the Espressif ESP-IDF SDK.
 
