@@ -35,9 +35,10 @@ firmware/hostsim/build/
 # Python bytecode
 __pycache__/
 
-# Agent skill installs (local tooling, not project deliverables)
-.agents/
-skills-lock.json
+# Agent skills: esp32-firmware-engineer is vendored with the repo;
+# future local-only skill installs stay untracked
+.agents/skills/*
+!.agents/skills/esp32-firmware-engineer
 
 # generated build stamp (pre_build_stamp.py)
 firmware/include/build_stamp.h
