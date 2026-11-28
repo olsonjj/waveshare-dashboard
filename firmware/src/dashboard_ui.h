@@ -1,6 +1,8 @@
 /**
- * dashboard_ui.h — two-tab demo dashboard (solar + web stats)
- * Mock data today; swap the refresh timer for real data sources later.
+ * dashboard_ui.h — two-tab dashboard: Solar telemetry + History
+ * (30-day / 26-week production views). Live data arrives via the push
+ * stream setters below; every setter buffers — the 1 Hz coalesce timer
+ * applies pending updates in one frame (see dashboard_ui.cpp).
  */
 #ifndef DASHBOARD_UI_H
 #define DASHBOARD_UI_H
@@ -12,10 +14,6 @@ void dashboard_ui_init(void);
 
 /* Switch tabs programmatically (host simulator / tests). */
 void dashboard_ui_select_tab(int idx);
-
-/* Update the "Open PRs" card. Pass note != nullptr to show an error/status
- * instead of a number (e.g. "API off"). Must be called with the LVGL lock held. */
-void dashboard_ui_set_pr_count(uint32_t count, const char *note);
 
 /** Update the Solar tab: current power (W), energy produced today (Wh),
  *  today's peak power (W), energy over the trailing 7 days (Wh), and a
@@ -35,6 +33,23 @@ void dashboard_ui_set_solar(uint32_t watts_now, uint32_t wh_today,
  *  the 1 Hz coalesce timer (≤1 s display latency), in the same frame as
  *  solar/clock updates. Must be called with the LVGL adapter lock held. */
 void dashboard_ui_set_chart(const float kwh[96]);
+
+/** Update the History tab series: 30 daily kWh totals (index 29 = today)
+ *  and 26 Mon-Sun weekly kWh totals (index 25 = the current week),
+ *  oldest first. Negative entries mean "not recorded" and render no bar
+ *  (a missing day/week reads as a gap, never as 0.0). Buffers only —
+ *  applied by the 1 Hz coalesce timer while the History tab is visible
+ *  (≤1 s display latency); a tab switch re-applies immediately. Must be
+ *  called with the LVGL adapter lock held. */
+void dashboard_ui_set_history(const float days_kwh[30], const float weeks_kwh[26]);
+
+/** Switch the history chart mode: 0 = Daily (30 days), 1 = Weekly
+ *  (26 weeks). Host simulator / tests — on the device the chart card's
+ *  DAILY / WEEKLY toggle buttons drive this. Unlike the setters above
+ *  this touches live widgets immediately (no buffering), so call it
+ *  ONLY from LVGL context — the LVGL task itself, or another task while
+ *  holding the esp_lv_adapter lock. */
+void dashboard_ui_set_history_mode(int mode);
 
 /** Show/hide the header "NETWORK LOST" pill. up=true hides it (push link
  *  established, or the Wi-Fi handshake is still in progress at boot);

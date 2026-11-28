@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "esp32-firmware-engineer": {
+      "source": "adamlipecz/esp32-firmware-engineer-skill",
+      "commit": "2d5737faed742c09dfe89197871b635e7608376b",
+      "sourceType": "github",
+      "skillPath": "esp32-firmware-engineer/SKILL.md",
+      "computedHash": "da319374f43f197620eceabc721aa0de3f34042fe49532c6f876e9bfbbebc276"
+    }
+  }
+}

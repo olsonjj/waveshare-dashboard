@@ -607,3 +607,24 @@ interaction latency (~0.4 s full-screen render per touch) and future
 bus headroom — is quality work, not rescue, per PERFORMANCE.md §4.
 Triggers to revisit Step 2: touch latency actually bothers a user, or a
 new bus user appears (audio, camera, heavier UI).
+
+## 2026-11-21: Ghosting saga CLOSED — the idle-class artifact was an ESP-IDF driver bug
+
+The persistent "ghost rows below the framebuffer" phenomenon (see
+docs/GHOSTING_INVESTIGATION.md §10; the long search §1–§9 correctly
+exonerated radio, PSU, thermal, EMI, cable, firmware contents, and heap)
+was a bug in the ESP-IDF `esp_lcd` RGB driver shipped precompiled with
+arduino-esp32 3.3.12: **espressif/esp-idf#19070**, a bounce-buffer
+desync — with `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` a DMA restart
+relaunches from bounce buffer 0 but the software index (`bb_eof_count`)
+was never re-synchronized, so one lost EOF corrupts the picture
+indefinitely.
+
+**Fix in repo:** `patches/esp_lcd_19070.patch` (commit c5e7382) rebuilt
+from patched v5.5.5 IDF source in Docker and swapped in as
+`libesp_lcd.a` — full recipe + sunset condition (drop the patch once a
+tagged IDF release + arduino-esp32 3.3.13+ ship the fix) in
+`patches/README.md`. Ghost resolved; PSU-swap/FPC-reseat/RMA candidates
+from the 11-18 handoff are moot. Side effect: this closes the Step 1
+PERFORMANCE.md follow-up "eyeball the panel" — the residual risk it
+worried about is the bug that no longer exists.

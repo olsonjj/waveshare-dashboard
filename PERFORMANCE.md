@@ -185,7 +185,13 @@ core-0 unchanged (~97% IDLE). Success criterion "≥50% IDLE on the LVGL
 core" — met with margin. One honest gap: no automated visual check ran
 (glitch_watch needs the stripped SNAPSHOT/LVSNAP commands, absent from
 this build) — risk is near nil since Step 1 only *reduces* write
-traffic into the scan path, but eyeball the panel when convenient.
+traffic into the scan path. [Closed 2026-11-21: the ghost-recurrence concern
+this gap pointed at is root-caused and fixed same-day — the idle-class
+artifact was the esp_lcd bounce-buffer desync bug
+(espressif/esp-idf#19070), fixed via `patches/esp_lcd_19070.patch`
+(see `patches/README.md` and GHOSTING_INVESTIGATION §10). The bug lives
+below the framebuffer, so Step 1's write-traffic reduction could not
+have touched it.] 
 
 **Decision (judgment call, recorded 2026-11-21): do NOT proceed to
 Step 2 now.** Nothing starves; renders sit at the app's true 1 Hz
@@ -306,6 +312,18 @@ worth it for functions executed *often enough to matter*. A dashboard that
 sleeps between one render per second and yields the rest is arguably
 already at a defensible endpoint. Steps 2–3 are about reclaiming headroom
 for a future bus user, not about rescuing anything broken today.
+
+**History tab (2026-11-28) — the floor is preserved.** The second tab
+(HISTORY, `spec-history-tab.md`) keeps the coalesce contract and makes it
+tab-aware: `dashboard_ui_set_history` is buffer-only like every setter;
+the 1 Hz timer applies `apply_solar`/`apply_chart`/`update_now_line` only
+when the Solar tab is visible and `apply_history` only when the History
+tab is visible (LVGL skips invalidation on hidden-object children anyway,
+but the guards also skip the work); a tab switch or a Daily/Weekly toggle
+re-applies the latest buffered data in that single incoming frame, so no
+panel is ever stale and no extra frame is ever scheduled. Net per-second
+invalidation count at rest: unchanged (one per second, whatever tab is
+showing).
 
 ---
 

@@ -357,3 +357,39 @@ asymmetric value (a ghost is decisive, a clean run is weak given
    nearly complete); optionally first run the DBG1_NO_WIFI 24 h test
    to make the packet unanswerable.
 3. Clean after reseat → keep watching several days.
+
+*Superseded by §10 below — none of these steps were needed.*
+
+## 10. 2026-11-21: SOLVED — esp_lcd bounce-buffer desync (espressif/esp-idf#19070)
+
+Both the 11-19 ~05:50 and ~14:58 idle-class episodes (§9) trace to a bug in
+the ESP-IDF `esp_lcd` RGB driver as bundled with arduino-esp32 3.3.12
+(ESP-IDF v5.5.5, shipped precompiled as `libesp_lcd.a`):
+
+In bounce-buffer mode with `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y`, a DMA
+restart relaunches from **bounce buffer 0**, but the software index
+(`panel->bb_eof_count % 2`) is never re-synchronized — one lost EOF
+corrupts the picture and it stays corrupted.
+
+This explains the whole artifact signature:
+- synchronized B0/B1/LVGL captures were **pixel-clean** (§7, §9) — the
+  corruption was generated **below the framebuffer**, in the DMA restart
+  path, exactly where every elimination experiment pointed;
+- onset was sporadic after hours of uptime (one lost EOF is a race, not
+  a load function) and uncorrelated with PSU, thermal, EMI, cable, radio
+  airtime, or build contents — all correctly exonerated in §7–§9;
+- the fetch-class noise (§8, bus contention) was a real but *separate*
+  mechanism, already solved by the push rearchitecture.
+
+**Fix (in repo):** `patches/esp_lcd_19070.patch` — moves
+`portENTER_CRITICAL_ISR` so `bb_eof_count` resets inside the critical
+section of `lcd_rgb_panel_try_restart_transmission()`, re-syncing the
+software index to buffer 0 on every VSYNC restart. Recipe (Docker IDF
+v5.5.5 build → `libesp_lcd.a` swap) in `patches/README.md`; committed as
+c5e7382. Upstream: fixed on `release/v5.5`/`master`, first tagged release
+that carries it TBD — until then the manual `.a` swap must be reapplied on
+toolchain updates (sunset note in `patches/README.md`).
+
+**Verdict: saga closed.** FPC reseat, Waveshare RMA, PSU swap: moot.
+`glitch_watch.py` stays available for any future visual-regression watch,
+but no standing watch is required.

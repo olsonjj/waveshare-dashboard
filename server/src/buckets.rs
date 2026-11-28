@@ -12,6 +12,8 @@
 //! — so every path here is deterministic under test without hardware.
 
 pub const N_BUCKETS: usize = 96;
+pub const N_HIST_DAYS: usize = 30;
+pub const N_HIST_WEEKS: usize = 26;
 
 /// Straddle-carry freshness gate: the bucket-boundary sample must land
 /// within 3 poll intervals (60 s each) of the previous sample, else the
@@ -49,6 +51,12 @@ pub struct DayState {
     pub watts_now: u32,
     pub wh_today: u32,
     pub wh_7day: u32,
+    /// Trailing 30 local days of production in kWh (index 29 = today);
+    /// -1.0 = no recorded data.
+    pub history_days_kwh: [f32; N_HIST_DAYS],
+    /// Trailing 26 Mon-Sun weeks of production in kWh (index 25 = current
+    /// week); -1.0 = no recorded data.
+    pub history_weeks_kwh: [f32; N_HIST_WEEKS],
 }
 
 impl DayState {
@@ -64,7 +72,44 @@ impl DayState {
             watts_now: 0,
             wh_today: 0,
             wh_7day: 0,
+            history_days_kwh: [-1.0; N_HIST_DAYS],
+            history_weeks_kwh: [-1.0; N_HIST_WEEKS],
         }
+    }
+}
+
+/// Howard Hinnant civil-from-days inverse: days since 1970-01-01 (Thu).
+fn days_from_ymd(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.parse().ok()?;
+    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Mon-Sun week index (1970-01-05 is Monday of week 1).
+fn week_index_from_days(days: i64) -> i64 {
+    (days + 3).div_euclid(7)
+}
+
+fn shift_series(src: &[f32], dst: &mut [f32], delta: i64) {
+    if delta == 0 {
+        dst.copy_from_slice(src);
+    } else if delta > 0 {
+        let d = delta as usize;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = src.get(i + d).copied().unwrap_or(-1.0);
+        }
+    } else {
+        dst.fill(-1.0);
     }
 }
 
@@ -72,11 +117,24 @@ impl DayState {
 /// card is deliberately PRESERVED (the spec resets only `wh_today` and
 /// `watts_peak_today`; the trailing-7-day window changes at most by the
 /// next poll's re-read) — it would otherwise blink 0 for up to 60 s at
-/// midnight.
+/// midnight. Historical daily/weekly arrays shift to the new date so
+/// yesterday moves cleanly into index 28 at midnight before the first poll.
 pub fn rollover(st: &mut DayState, date: &str) {
     let wh_7day = st.wh_7day;
+    let old_days = st.history_days_kwh;
+    let old_weeks = st.history_weeks_kwh;
+    let old_d = days_from_ymd(&st.date);
+    let new_d = days_from_ymd(date);
+
     *st = DayState::new(date);
     st.wh_7day = wh_7day;
+
+    if let (Some(od), Some(nd)) = (old_d, new_d) {
+        shift_series(&old_days, &mut st.history_days_kwh, nd - od);
+        let ow = week_index_from_days(od);
+        let nw = week_index_from_days(nd);
+        shift_series(&old_weeks, &mut st.history_weeks_kwh, nw - ow);
+    }
 }
 
 /// Roll over to `date` when it differs from the state's date. Returns
@@ -357,5 +415,60 @@ mod tests {
         apply(&mut st, 0, 1060, D1, bk + 1);
         assert_eq!(st.wh_start[bk + 1], 0.0);
         assert_eq!(st.kwh[bk + 1], 0.0);
+    }
+
+    #[test]
+    fn rollover_shifts_daily_and_weekly_history_on_mon_sun_boundary() {
+        // 2026-11-28 = Saturday, 2026-11-29 = Sunday, 2026-11-30 = Monday
+        let mut st = DayState::new("2026-11-28");
+        st.history_days_kwh[N_HIST_DAYS - 1] = 14.5;
+        st.history_days_kwh[N_HIST_DAYS - 2] = 9.0;
+        st.history_weeks_kwh[N_HIST_WEEKS - 1] = 80.0;
+
+        // Sat -> Sun: daily shifts left by 1, weekly stays in same Mon-Sun week
+        rollover(&mut st, "2026-11-29");
+        assert_eq!(st.history_days_kwh[N_HIST_DAYS - 3], 9.0);
+        assert_eq!(st.history_days_kwh[N_HIST_DAYS - 2], 14.5);
+        assert_eq!(st.history_days_kwh[N_HIST_DAYS - 1], -1.0);
+        assert_eq!(st.history_weeks_kwh[N_HIST_WEEKS - 1], 80.0);
+
+        // Give Sunday some production, then roll Sun -> Mon: both daily & weekly shift left
+        st.history_days_kwh[N_HIST_DAYS - 1] = 5.5;
+        st.history_weeks_kwh[N_HIST_WEEKS - 1] = 85.5;
+        rollover(&mut st, "2026-11-30");
+        assert_eq!(st.history_days_kwh[N_HIST_DAYS - 2], 5.5);
+        assert_eq!(st.history_days_kwh[N_HIST_DAYS - 1], -1.0);
+        assert_eq!(st.history_weeks_kwh[N_HIST_WEEKS - 2], 85.5);
+        assert_eq!(st.history_weeks_kwh[N_HIST_WEEKS - 1], -1.0);
+    }
+
+    /* The hand-rolled Hinnant inverse and Monday-anchored week index are
+     * the ONLY date math on the rollover path (store.rs uses chrono for
+     * `load_history`). This test pins both formulas to chrono so the two
+     * implementations cannot silently desync — it spans leap years
+     * (2024, 2028, 2032) and DST-change months. */
+    #[test]
+    fn days_from_ymd_and_week_index_agree_with_chrono() {
+        use chrono::{Datelike, Duration, NaiveDate, Weekday};
+
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(); // a Monday
+        let end = NaiveDate::from_ymd_opt(2032, 1, 1).unwrap();
+        let mut prev_wi = week_index_from_days(days_from_ymd("2023-12-31").unwrap());
+        let mut d = start;
+        while d < end {
+            let ds = d.format("%Y-%m-%d").to_string();
+            let days = days_from_ymd(&ds).unwrap_or_else(|| panic!("parse failed for {ds}"));
+            assert_eq!(days, (d - epoch).num_days(), "civil-date inverse for {ds}");
+
+            let wi = week_index_from_days(days);
+            assert_eq!(
+                wi - prev_wi,
+                i64::from(d.weekday() == Weekday::Mon),
+                "week index must bump exactly on Mondays (at {ds})"
+            );
+            prev_wi = wi;
+            d += Duration::days(1);
+        }
     }
 }

@@ -36,28 +36,29 @@ fn main() {
     };
     let conn = Arc::new(Mutex::new(conn));
 
-    // load today's row, or start fresh; prune older days (today only)
+    // load today's row, or start fresh; retain historical days for Daily/Weekly views
     let now = now_epoch();
     let today = local_parts(now).date;
-    let state = Arc::new(Mutex::new(
-        store::load_today(&conn.lock().unwrap_or_else(|e| e.into_inner()), &today).unwrap_or_else(|| {
+    let state = Arc::new(Mutex::new({
+        let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = store::load_today(&c, &today).unwrap_or_else(|| {
             println!("[state] fresh day {today}");
             DayState::new(&today)
-        }),
-    ));
-    if let Ok(n) = store::prune(&conn.lock().unwrap_or_else(|e| e.into_inner()), &today) {
-        if n > 0 {
-            println!("[state] pruned {n} old day row(s)");
-        }
-    }
+        });
+        let hist = store::load_history(&c, &today, st.last_wh);
+        st.history_days_kwh = hist.days_kwh;
+        st.history_weeks_kwh = hist.weeks_kwh;
+        st
+    }));
     {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
         println!(
-            "[state] {} loaded: {} buckets set, peak {} W, last wh {}",
+            "[state] {} loaded: {} buckets set, peak {} W, last wh {}, {} history day(s)",
             st.date,
             st.kwh.iter().filter(|k| **k >= 0.0).count(),
             st.peak_w,
-            st.last_wh
+            st.last_wh,
+            st.history_days_kwh.iter().filter(|k| **k >= 0.0).count()
         );
     }
 
@@ -67,7 +68,6 @@ fn main() {
         let conn = conn.clone();
         let envoy = EnvoyClient::new(&cfg.envoy_host, &cfg.envoy_token);
         let interval = cfg.poll_interval_s.max(5);
-        let mut last_date = today.clone();
         std::thread::spawn(move || loop {
             let t0 = std::time::Instant::now();
             match envoy.fetch() {
@@ -86,19 +86,13 @@ fn main() {
                         lp.bucket,
                     );
                     st.wh_7day = r.wh_7day;
-                    if let Err(e) = store::save_today(&conn.lock().unwrap_or_else(|e| e.into_inner()), &st) {
+                    let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = store::save_today(&c, &st) {
                         eprintln!("[poll] db save failed: {e}");
                     }
-                    // prune yesterday's row once the local date rolls over
-                    // (the startup prune only covers days that predate launch)
-                    if lp.date != last_date {
-                        if let Ok(n) = store::prune(&conn.lock().unwrap_or_else(|e| e.into_inner()), &lp.date) {
-                            if n > 0 {
-                                println!("[poll] pruned {n} old day row(s)");
-                            }
-                        }
-                        last_date = lp.date.clone();
-                    }
+                    let hist = store::load_history(&c, &lp.date, st.last_wh);
+                    st.history_days_kwh = hist.days_kwh;
+                    st.history_weeks_kwh = hist.weeks_kwh;
                     println!(
                         "[poll] {} W, {} Wh today, {} Wh 7d ({:?})",
                         r.watts_now,

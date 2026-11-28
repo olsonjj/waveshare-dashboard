@@ -42,7 +42,9 @@ mirrors the old Unity case list.
 ![Dashboard screenshot](docs/screenshot.png)
 
 *Rendered by the host simulator (`firmware/hostsim/`) — the same
-`dashboard_ui.cpp` the board runs, with a canned mid-afternoon sample.*
+`dashboard_ui.cpp` the board runs, with canned sample data: the Solar
+tab (top) and the History tab's Daily 30-day and Weekly 26-week views
+(below). On hardware the same frames come off the 1 s push stream.*
 
 ## Layout
 
@@ -107,7 +109,13 @@ arduino-esp32 core (3.3.13+) ship the fix upstream (it's already on
 ## Status
 
 - [x] Bring-up (screen, touch, flashing) — 2024-11
-- [x] LVGL dashboard UI (Solar tab live; GitHub tab designed but hidden)
+- [x] LVGL dashboard UI (Solar tab live; tab 2 reserved for the upcoming
+      Settings tab — the on-device GitHub idea is retired,
+      `spec-settings-tab.md`)
+- [x] History tab: server retains past days in SQLite, pushes trailing
+      30-day daily + 26-week Mon-Sun totals on the same `"v": 1` line
+      (additive `history_days_kwh` / `history_weeks_kwh`); board renders
+      Daily/Weekly bar charts + summary cards (`spec-history-tab.md`)
 - [x] Push rearchitecture: board = pure renderer, host = Rust push
       service; radio airtime = ~1 s connect + ms receives
 - [x] 96-bucket (15-minute) generation bar chart, from the push stream
