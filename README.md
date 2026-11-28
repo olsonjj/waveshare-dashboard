@@ -111,11 +111,11 @@ arduino-esp32 core (3.3.13+) ship the fix upstream (it's already on
 - [x] Bring-up (screen, touch, flashing) — 2024-11
 - [x] LVGL dashboard UI (Solar tab live; tab 2 reserved for the upcoming
       Settings tab — the on-device GitHub idea is retired,
-      `spec-settings-tab.md`)
+      `specs/spec-settings-tab.md`)
 - [x] History tab: server retains past days in SQLite, pushes trailing
       30-day daily + 26-week Mon-Sun totals on the same `"v": 1` line
       (additive `history_days_kwh` / `history_weeks_kwh`); board renders
-      Daily/Weekly bar charts + summary cards (`spec-history-tab.md`)
+      Daily/Weekly bar charts + summary cards (`specs/spec-history-tab.md`)
 - [x] Push rearchitecture: board = pure renderer, host = Rust push
       service; radio airtime = ~1 s connect + ms receives
 - [x] 96-bucket (15-minute) generation bar chart, from the push stream
