@@ -42,7 +42,9 @@ mirrors the old Unity case list.
 ![Dashboard screenshot](docs/screenshot.png)
 
 *Rendered by the host simulator (`firmware/hostsim/`) — the same
-`dashboard_ui.cpp` the board runs, with a canned mid-afternoon sample.*
+`dashboard_ui.cpp` the board runs, with canned sample data: the Solar
+tab (top) and the History tab's Daily 30-day and Weekly 26-week views
+(below). On hardware the same frames come off the 1 s push stream.*
 
 ## Layout
 
