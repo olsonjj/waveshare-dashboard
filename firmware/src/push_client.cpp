@@ -53,7 +53,7 @@ static const TickType_t UI_LOCK_TIMEOUT = pdMS_TO_TICKS(5000);
  * 96 float buckets + scalar fields comfortably fit; oversized lines are
  * dropped and logged rather than corrupting the next one. */
 #define N_BUCKETS 96
-static const size_t LINE_BUF_LEN = 2048;
+static const size_t LINE_BUF_LEN = 4096;   /* hist arrays: ~1.1-1.4 KB lines */
 
 /* ---------- state ---------- */
 
@@ -168,6 +168,24 @@ static void process_line(char *line)
         }
     }
 
+    /* history windows: trailing 30 days / 26 Mon-Sun weeks; -1.0 = not
+     * recorded (renders as an empty gap, never a 0.0 kWh bar) */
+    static const int N_HIST_DAYS = 30;
+    static const int N_HIST_WEEKS = 26;
+    float hist_days[N_HIST_DAYS], hist_weeks[N_HIST_WEEKS];
+    for (int i = 0; i < N_HIST_DAYS; i++) hist_days[i] = -1.0f;
+    for (int i = 0; i < N_HIST_WEEKS; i++) hist_weeks[i] = -1.0f;
+    JsonArrayConst hdays = doc["history_days_kwh"];
+    if (!hdays.isNull()) {
+        int n = hdays.size() < N_HIST_DAYS ? (int)hdays.size() : N_HIST_DAYS;
+        for (int i = 0; i < n; i++) hist_days[i] = hdays[i] | (-1.0f);
+    }
+    JsonArrayConst hwks = doc["history_weeks_kwh"];
+    if (!hwks.isNull()) {
+        int n = hwks.size() < N_HIST_WEEKS ? (int)hwks.size() : N_HIST_WEEKS;
+        for (int i = 0; i < n; i++) hist_weeks[i] = hwks[i] | (-1.0f);
+    }
+
     /* "last updated" pill: when this line was pushed (local wall time) */
     char upd[16] = "--:--";
     if (epoch > 0) {
@@ -181,6 +199,7 @@ static void process_line(char *line)
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) == ESP_OK) {
         dashboard_ui_set_solar(watts_now, wh_today, peak, wh_7day, upd);
         dashboard_ui_set_chart(kwh);
+        dashboard_ui_set_history(hist_days, hist_weeks);
         esp_lv_adapter_unlock();
     } else {
         Serial.println("[push] ui lock TIMEOUT - update skipped");

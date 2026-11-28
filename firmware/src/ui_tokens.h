@@ -47,7 +47,6 @@ inline lv_color_t color_power(void)     { return solar_amber(); }
 inline lv_color_t color_yield(void)     { return green(); }
 inline lv_color_t color_now(void)       { return cyan(); }
 inline lv_color_t color_alert(void)     { return danger(); }
-inline lv_color_t color_github(void)    { return green(); }   /* repos pill, active gh tab */
 
 /* -------- radii -------- */
 enum : int {

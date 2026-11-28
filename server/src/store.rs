@@ -16,11 +16,20 @@
 //! A mid-day restart reloads the row for today and continues: the bucket
 //! baselines (`wh_start`) and the last accepted sample survive, so no
 //! production is double-counted or lost across the restart.
-//! Retention is today only — rows for other dates are pruned.
+//! Retention: historical `day` rows are kept so `load_history` can
+//! compute the trailing 30 daily totals and 26 Mon-Sun weekly totals.
 
+use std::collections::HashMap;
+
+use chrono::{Datelike, Days, NaiveDate};
 use rusqlite::{params, Connection};
 
-use crate::buckets::{DayState, N_BUCKETS};
+use crate::buckets::{DayState, N_BUCKETS, N_HIST_DAYS, N_HIST_WEEKS};
+
+pub struct HistorySeries {
+    pub days_kwh: [f32; N_HIST_DAYS],
+    pub weeks_kwh: [f32; N_HIST_WEEKS],
+}
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -129,9 +138,86 @@ pub fn save_today(conn: &Connection, st: &DayState) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Delete rows for dates other than `date` (retention: today only).
-pub fn prune(conn: &Connection, date: &str) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM day WHERE date != ?1", params![date])
+/// Optional retention helper for a future cap: delete rows strictly
+/// older than `cutoff` (keep `cutoff` and later). Production retains
+/// historical rows for `load_history` — nothing calls this today.
+pub fn prune_older_than(conn: &Connection, cutoff: &str) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM day WHERE date < ?1", params![cutoff])
+}
+
+/// Build the trailing 30 daily totals (`days_kwh`, index 29 = `today`) and
+/// trailing 26 Mon-Sun weekly totals (`weeks_kwh`, index 25 = current week)
+/// from persisted `day` rows plus `today_last_wh` for `today`. Missing days
+/// (and weeks with zero recorded days) stay `-1.0`.
+///
+/// Known accuracy limit (accepted in spec-history-tab.md): `last_wh` is
+/// the end-of-day counter, so a day with an Envoy counter reset (gateway
+/// reboot / TZ mismatch re-anchor, see `buckets.rs`) under-reports — the
+/// day shows the post-reset total, not pre+post. Summing the persisted
+/// non-negative `kwh` buckets instead would close that gap if it ever
+/// matters on the charts.
+pub fn load_history(conn: &Connection, today: &str, today_last_wh: i64) -> HistorySeries {
+    let mut out = HistorySeries {
+        days_kwh: [-1.0; N_HIST_DAYS],
+        weeks_kwh: [-1.0; N_HIST_WEEKS],
+    };
+    let Ok(today_nd) = NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+        return out;
+    };
+    let day_start = today_nd - Days::new((N_HIST_DAYS - 1) as u64);
+    let this_monday = today_nd - Days::new(today_nd.weekday().num_days_from_monday() as u64);
+    let week_start = this_monday - Days::new(((N_HIST_WEEKS - 1) * 7) as u64);
+    let earliest = day_start.min(week_start);
+
+    let mut by_date: HashMap<NaiveDate, i64> = HashMap::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT date, last_wh FROM day WHERE date >= ?1 AND date <= ?2")
+    {
+        let start_s = earliest.format("%Y-%m-%d").to_string();
+        let end_s = today_nd.format("%Y-%m-%d").to_string();
+        if let Ok(rows) = stmt.query_map(params![start_s, end_s], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if row.1 >= 0 {
+                    if let Ok(d) = NaiveDate::parse_from_str(&row.0, "%Y-%m-%d") {
+                        by_date.insert(d, row.1);
+                    }
+                }
+            }
+        }
+    }
+
+    if today_last_wh >= 0 {
+        by_date.insert(today_nd, today_last_wh);
+    } else {
+        by_date.remove(&today_nd);
+    }
+
+    for i in 0..N_HIST_DAYS {
+        let d = day_start + Days::new(i as u64);
+        if let Some(&wh) = by_date.get(&d) {
+            out.days_kwh[i] = wh as f32 / 1000.0;
+        }
+    }
+
+    for w in 0..N_HIST_WEEKS {
+        let mon = week_start + Days::new((w * 7) as u64);
+        let mut sum_wh: i64 = 0;
+        let mut count = 0;
+        for offset in 0..7 {
+            let d = mon + Days::new(offset);
+            if let Some(&wh) = by_date.get(&d) {
+                sum_wh += wh;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            out.weeks_kwh[w] = sum_wh as f32 / 1000.0;
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -256,7 +342,7 @@ mod tests {
         let conn = tmp_db();
         save_today(&conn, &DayState::new("2026-11-18")).unwrap();
         save_today(&conn, &DayState::new(D1)).unwrap();
-        assert_eq!(prune(&conn, D1).unwrap(), 1);
+        assert_eq!(prune_older_than(&conn, D1).unwrap(), 1);
         assert!(load_today(&conn, D1).is_some());
         assert!(load_today(&conn, "2026-11-18").is_none());
     }
@@ -280,5 +366,50 @@ mod tests {
         let re = load_today(&conn, "2026-11-20").unwrap();
         assert!(re.kwh.iter().all(|k| *k < 0.0));
         assert_eq!(re.peak_w, 0);
+    }
+
+    fn save_day_wh(conn: &Connection, date: &str, wh: i64) {
+        let mut st = DayState::new(date);
+        st.last_wh = wh;
+        save_today(conn, &st).unwrap();
+    }
+
+    #[test]
+    fn load_history_computes_30d_and_26w_mon_sun_with_gaps_and_zero_days() {
+        let conn = tmp_db();
+        // 2026-11-28 is a Saturday (Mon of current week is 2026-11-23).
+        // Seed:
+        // - 2026-11-28 (today, Sat) -> live override 2500 Wh
+        // - 2026-11-25 (Wed, current week) -> 10000 Wh
+        // - 2026-11-23 (Mon, current week) -> 0 Wh (recorded zero-production day)
+        // - 2026-11-22 (Sun, previous week!) -> 12000 Wh (must NOT bleed into current week)
+        // - 2026-11-16 (Mon, previous week) -> 8000 Wh
+        // - 2026-10-30 (day index 0 of 30d window ending 2026-11-28) -> 5000 Wh
+        // - 2026-10-29 (just outside 30d window, still inside 26w window) -> 7000 Wh
+        save_day_wh(&conn, "2026-10-29", 7000);
+        save_day_wh(&conn, "2026-10-30", 5000);
+        save_day_wh(&conn, "2026-11-16", 8000);
+        save_day_wh(&conn, "2026-11-22", 12000);
+        save_day_wh(&conn, "2026-11-23", 0);
+        save_day_wh(&conn, "2026-11-25", 10000);
+        save_day_wh(&conn, "2026-11-28", 1000); // stale DB value overridden by live 2500
+
+        let h = load_history(&conn, "2026-11-28", 2500);
+        // 30-day window: [2026-10-30 .. 2026-11-28]
+        assert!((h.days_kwh[0] - 5.0).abs() < 1e-6); // 2026-10-30
+        assert!(h.days_kwh[1] < 0.0); // 2026-10-31 missing
+        assert!((h.days_kwh[23] - 12.0).abs() < 1e-6); // 2026-11-22
+        assert_eq!(h.days_kwh[24], 0.0); // 2026-11-23 present with 0 Wh
+        assert!((h.days_kwh[26] - 10.0).abs() < 1e-6); // 2026-11-25
+        assert!((h.days_kwh[29] - 2.5).abs() < 1e-6); // 2026-11-28 live override
+
+        // 26-week Mon-Sun window: index 25 = 2026-11-23..2026-11-29 (0 + 10000 + 2500 = 12.5 kWh)
+        assert!((h.weeks_kwh[25] - 12.5).abs() < 1e-6);
+        // index 24 = 2026-11-16..2026-11-22 (8000 + 12000 = 20.0 kWh)
+        assert!((h.weeks_kwh[24] - 20.0).abs() < 1e-6);
+        // index 23 = 2026-11-09..2026-11-15 (empty -> -1.0)
+        assert!(h.weeks_kwh[23] < 0.0);
+        // index 21 = 2026-10-26..2026-11-01 (2026-10-29 7000 + 2026-10-30 5000 = 12.0 kWh)
+        assert!((h.weeks_kwh[21] - 12.0).abs() < 1e-6);
     }
 }

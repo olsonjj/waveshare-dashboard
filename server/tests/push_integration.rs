@@ -41,6 +41,8 @@ fn fake_board_receives_wellformed_json_at_1s_cadence() {
         st.wh_today = 21651;
         st.peak_w = 5120;
         st.wh_7day = 987_650;
+        st.history_days_kwh[29] = 21.651;
+        st.history_weeks_kwh[25] = 112.5;
     }
 
     let conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -72,6 +74,14 @@ fn fake_board_receives_wellformed_json_at_1s_cadence() {
         assert_eq!(v["wh_7day"], 987650);
         assert_eq!(v["kwh_15m"].as_array().unwrap().len(), 96);
         assert!((v["kwh_15m"][42].as_f64().unwrap() - 1.5).abs() < 1e-6);
+        let h_days = v["history_days_kwh"].as_array().unwrap();
+        assert_eq!(h_days.len(), 30);
+        assert!((h_days[29].as_f64().unwrap() - 21.651).abs() < 1e-4);
+        assert!(h_days[0].as_f64().unwrap() < 0.0);
+        let h_weeks = v["history_weeks_kwh"].as_array().unwrap();
+        assert_eq!(h_weeks.len(), 26);
+        assert!((h_weeks[25].as_f64().unwrap() - 112.5).abs() < 1e-4);
+        assert!(h_weeks[0].as_f64().unwrap() < 0.0);
         let epoch = v["epoch"].as_i64().unwrap();
         assert!(epoch >= prev_epoch, "epochs are non-decreasing");
         prev_epoch = epoch;

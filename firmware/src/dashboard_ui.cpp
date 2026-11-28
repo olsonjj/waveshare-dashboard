@@ -2,11 +2,13 @@
  * dashboard_ui.cpp — v2 "Solar Ops" dashboard, built to the design mockup.
  *
  * Screen 800x480, dark theme, two functional tabs:
- *   Tab 1 "SOLAR TELEMETRY" — current power card + donut, total yield card
- *                             with target bar, 96-bucket generation bar
- *                             chart (15-minute kWh; live data via
- *                             dashboard_ui_set_chart).
- *   Tab 2 "GITHUB OPS"      — intentionally empty for now (design only).
+ *   Tab 0 "SOLAR TELEMETRY" — current power card, total yield card,
+ *                             96-bucket generation bar chart (15-minute
+ *                             kWh; live data via dashboard_ui_set_chart).
+ *   Tab 1 "HISTORY"         — 30-day / 26-week production views: window
+ *                             total + best-period summary cards and a
+ *                             Daily/Weekly bar chart (live data via
+ *                             dashboard_ui_set_history).
  *
  * Static mock values only fill the cards until the first data poll;
  * a 1 s timer ticks the header clock from the system clock (TZ set in
@@ -143,47 +145,55 @@ static lv_obj_t *make_sun_icon(lv_obj_t *parent)
     return cv;
 }
 
-/* GitHub mark approximation, 20x20 */
-static lv_obj_t *make_gh_icon(lv_obj_t *parent)
+/* bar-chart icon, 20x20 (HISTORY tab): four ascending bars on a
+ * shared baseline, amber like the Solar tab's sun */
+static lv_obj_t *make_hist_icon(lv_obj_t *parent)
 {
     static uint8_t buf[20 * 20 * 4];
     lv_obj_t *cv = lv_canvas_create(parent);
     lv_canvas_set_buffer(cv, buf, 20, 20, LV_IMG_CF_TRUE_COLOR_ALPHA);
     lv_canvas_fill_bg(cv, lv_color_black(), LV_OPA_TRANSP);
-    lv_color_t c = text_dim();
-    for (int y = 0; y < 20; y++) {
-        for (int x = 0; x < 20; x++) {
-            double dx = x - 9.5, dy = y - 9.5;
-            if (dx * dx + dy * dy <= 72.0) {
+    lv_color_t c = solar_amber();
+    static const int hgt[4] = {6, 10, 14, 18};
+    for (int b = 0; b < 4; b++) {
+        for (int y = 19 - hgt[b]; y <= 19; y++) {
+            for (int x = b * 5; x <= b * 5 + 2; x++) {
                 lv_canvas_set_px_color(cv, x, y, c);
                 lv_canvas_set_px_opa(cv, x, y, LV_OPA_COVER);
             }
         }
     }
-    struct Tri { double x1, y1, x2, y2, x3, y3; };
-    Tri ears[2] = {{3.5, 0.5, 1.0, 5.0, 7.0, 3.0},
-                   {15.5, 0.5, 18.0, 5.0, 12.0, 3.0}};
-    for (int y = 0; y < 20; y++) {
-        for (int x = 0; x < 20; x++) {
-            for (auto &t : ears) {
-                auto sgn = [](double ax, double ay, double bx, double by,
-                              double cx, double cy) {
-                    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-                };
-                bool neg = sgn(t.x1, t.y1, t.x2, t.y2, x, y) < 0 ||
-                           sgn(t.x2, t.y2, t.x3, t.y3, x, y) < 0 ||
-                           sgn(t.x3, t.y3, t.x1, t.y1, x, y) < 0;
-                bool pos = sgn(t.x1, t.y1, t.x2, t.y2, x, y) > 0 ||
-                           sgn(t.x2, t.y2, t.x3, t.y3, x, y) > 0 ||
-                           sgn(t.x3, t.y3, t.x1, t.y1, x, y) > 0;
-                if (!(neg && pos)) {
-                    lv_canvas_set_px_opa(cv, x, y, LV_OPA_TRANSP);
-                }
-            }
-        }
-    }
     lv_obj_clear_flag(cv, LV_OBJ_FLAG_CLICKABLE);
     return cv;
+}
+
+/* Daily/Weekly mode-toggle icons (12x12): thin 4-bar day grid vs.
+ * wide 3-bar week. Redrawn on state change (active = amber, inactive
+ * = dim) because canvas pixels cannot be restyled. */
+static uint8_t s_mode_icon_buf[2][12 * 12 * 4];
+
+static void draw_mode_icon(lv_obj_t *cv, bool weekly, lv_color_t c)
+{
+    lv_canvas_set_buffer(cv, s_mode_icon_buf[weekly ? 1 : 0], 12, 12,
+                         LV_IMG_CF_TRUE_COLOR_ALPHA);
+    lv_canvas_fill_bg(cv, lv_color_black(), LV_OPA_TRANSP);
+    if (!weekly) {
+        static const int hgt[4] = {4, 6, 8, 10};
+        for (int b = 0; b < 4; b++)
+            for (int y = 11 - hgt[b]; y <= 11; y++)
+                for (int x = b * 3; x <= b * 3 + 1; x++) {
+                    lv_canvas_set_px_color(cv, x, y, c);
+                    lv_canvas_set_px_opa(cv, x, y, LV_OPA_COVER);
+                }
+    } else {
+        static const int hgt[3] = {4, 7, 10};
+        for (int b = 0; b < 3; b++)
+            for (int y = 11 - hgt[b]; y <= 11; y++)
+                for (int x = b * 4; x <= b * 4 + 2; x++) {
+                    lv_canvas_set_px_color(cv, x, y, c);
+                    lv_canvas_set_px_opa(cv, x, y, LV_OPA_COVER);
+                }
+    }
 }
 
 /* dashed line with persistent point storage */
@@ -237,12 +247,22 @@ static bool s_pend_chart_pending;
 static float s_pend_chart[96];        /* -1.0f = no bar */
 static struct { bool pending; bool up; } s_pend_link;
 
-static void apply_chart(const float kwh[96]);   /* defined below; used at build */
+/* history series (30 days / 26 Mon-Sun weeks, -1.0f = not recorded).
+ * Doubles as the applied state: apply_history() reads them directly, so
+ * a tab or mode switch re-renders without waiting for a fresh line. */
+static float s_hist_days[30];
+static float s_hist_weeks[26];
+static bool s_hist_pending;
+/* the static mock card values stay until the first real push line —
+ * a tab switch only re-applies once real data has arrived */
+static bool s_solar_ever_set, s_chart_ever_set;
 
-/* GitHub tab is design-only for now — hidden until it gets real data. */
-#define GITHUB_TAB_ENABLED 0
+static void apply_chart(const float kwh[96]);   /* defined below; used at build */
+static void apply_history(void);                /* ditto */
+static void apply_solar(uint32_t, uint32_t, uint32_t, uint32_t, const char *);
+
 static lv_obj_t *tab_title[2];
-static lv_obj_t *panel_solar, *panel_github;
+static lv_obj_t *panel_solar, *panel_history;
 static lv_obj_t *clock_label;
 static int sel_tab = 0;
 
@@ -263,6 +283,53 @@ static constexpr int N_YLBL     = 5;                   /* 0..ymax, 4 intervals *
 static lv_obj_t *s_bucket_bar[N_BUCKETS];   /* bottom-anchored bar objects */
 static lv_obj_t *s_y_lbl[N_YLBL];           /* y-axis labels (text only)  */
 static lv_obj_t *s_now_line;               /* current-time marker (2 px) */
+
+/* ---- history tab geometry ----------------------------------------
+ * One pooled bar set shared by Daily (30 bars x 23-px slots, 15-px bars)
+ * and Weekly (26 bars x 26-px slots, 18-px bars) in the same plot box
+ * as the solar chart. The last index of the active window is the LIVE
+ * period (today / current Mon-Sun week, green); completed periods use
+ * the amber gradient; -1.0 entries render no bar. */
+static constexpr int N_HIST_DAYS  = 30;    /* trailing local days         */
+static constexpr int N_HIST_WEEKS = 26;    /* trailing Mon-Sun weeks      */
+static constexpr int N_HIST_BARS  = 30;    /* pooled bar objects          */
+static constexpr int N_HIST_XLBL  = 7;     /* reusable x-axis labels      */
+static constexpr int HIST_SLOT_D = 23, HIST_BAR_W_D = 15;
+static constexpr int HIST_SLOT_W = 26, HIST_BAR_W_W = 18;
+
+static int hist_mode = 0;                    /* 0 = daily, 1 = weekly        */
+
+static int hist_n(void)     { return hist_mode == 0 ? N_HIST_DAYS : N_HIST_WEEKS; }
+static int hist_slot(void)  { return hist_mode == 0 ? HIST_SLOT_D : HIST_SLOT_W; }
+static int hist_bar_w(void) { return hist_mode == 0 ? HIST_BAR_W_D : HIST_BAR_W_W; }
+static int hist_bar_left(int i)
+{
+    /* daily: 3-px side margin; weekly: 10-px — bars centered in slots */
+    return PAD_L + (hist_mode == 0 ? 3 : 10) + i * hist_slot() + 4;
+}
+/* 4 exact integer grid intervals: daily 4 kWh, weekly 40 kWh steps */
+static float hist_chart_ymax(float peak_kwh)
+{
+    float step = hist_mode == 0 ? 4.0f : 40.0f;
+    float ymax = step * ceilf(peak_kwh / step);
+    return ymax < step ? step : ymax;
+}
+
+static lv_obj_t *s_hist_bar[N_HIST_BARS];
+static lv_obj_t *s_hist_y_lbl[N_YLBL];
+static lv_obj_t *s_hist_x_lbl[N_HIST_XLBL];
+static lv_obj_t *s_hist_title_lbl;          /* chart card title            */
+static lv_obj_t *s_hist_mode_btn[2];        /* DAILY / WEEKLY toggle       */
+static lv_obj_t *s_hist_mode_lbl[2];
+static lv_obj_t *s_hist_mode_icon[2];
+/* summary cards */
+static lv_obj_t *s_hist_total_title_lbl;
+static lv_obj_t *s_hist_total_pill_lbl;     /* coverage ("14 / 30 days")  */
+static lv_obj_t *s_hist_total_val_lbl, *s_hist_total_unit_lbl;
+static lv_obj_t *s_hist_total_avg_lbl;
+static lv_obj_t *s_hist_best_title_lbl;
+static lv_obj_t *s_hist_best_val_lbl, *s_hist_best_unit_lbl;
+static lv_obj_t *s_hist_best_date_lbl;
 
 /* Position the current-time line so it tracks the current 15-minute
  * bucket's amber bar, using the same geometry as build_chart_card().
@@ -290,30 +357,52 @@ static void update_now_line(void)
 static void select_tab(int idx)
 {
     sel_tab = idx;
-    for (int i = 0; i < (GITHUB_TAB_ENABLED ? 2 : 1); i++) {
+    for (int i = 0; i < 2; i++) {
         bool on = (i == sel_tab);
         lv_obj_set_style_bg_opa(tab_btn[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         lv_obj_set_style_text_color(tab_title[i],
-                                    on ? (i == 0 ? solar_amber() : color_github())
-                                       : text_dim(), 0);
+                                    on ? solar_amber() : text_dim(), 0);
         if (on) lv_obj_clear_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
         else    lv_obj_add_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
     }
-#if GITHUB_TAB_ENABLED
-    if (sel_tab == 0) { lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
-                        lv_obj_add_flag(panel_github, LV_OBJ_FLAG_HIDDEN); }
-    else              { lv_obj_clear_flag(panel_github, LV_OBJ_FLAG_HIDDEN);
-                        lv_obj_add_flag(panel_solar, LV_OBJ_FLAG_HIDDEN); }
-#else
-    /* single-tab build: solar panel is the only content; panel_github was
-     * never created, so select_tab() must not touch it */
-    lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
-#endif
+    /* The incoming panel re-applies the latest buffered data in this
+     * single render frame (PERFORMANCE.md: no stale panel, no extra
+     * frames). */
+    if (sel_tab == 0) {
+        lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
+        if (s_solar_ever_set) {
+            apply_solar(s_pend_solar.watts_now, s_pend_solar.wh_today,
+                        s_pend_solar.watts_peak, s_pend_solar.wh_7day,
+                        s_pend_solar.updated);
+            s_pend_solar.pending = false;
+        }
+        if (s_chart_ever_set) {
+            apply_chart(s_pend_chart);
+            s_pend_chart_pending = false;
+        }
+    } else {
+        lv_obj_clear_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
+        apply_history();
+        s_hist_pending = false;
+    }
 }
 
 static void tab_click_cb(lv_event_t *e)
 {
     select_tab((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+/* Daily/Weekly toggle in the history chart card: re-renders the whole
+ * history view in the tapped frame (bars, axes, summary cards and the
+ * toggle chrome itself). */
+static void hist_mode_cb(lv_event_t *e)
+{
+    int m = (int)(intptr_t)lv_event_get_user_data(e);
+    if (m == hist_mode) return;
+    hist_mode = m;
+    apply_history();
 }
 
 /* ------------------------------------------------------------------ */
@@ -359,35 +448,29 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_add_event_cb(b0, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)0);
 
-    /* --- tab 1: GITHUB OPS (hidden until built) --- */
-#if GITHUB_TAB_ENABLED
+    /* --- tab 1: HISTORY --- */
     lv_obj_t *b1 = lv_btn_create(header);
     tab_btn[1] = b1;
-    lv_obj_set_size(b1, 234, 44);
+    lv_obj_set_size(b1, 156, 44);
     lv_obj_set_pos(b1, 278, 4);
     lv_obj_set_style_radius(b1, 10, 0);
-    lv_obj_set_style_bg_color(b1, green_tint(), 0);
+    lv_obj_set_style_bg_color(b1, amber_tint(), 0);
     lv_obj_set_style_bg_opa(b1, LV_OPA_TRANSP, 0);
     lv_obj_set_style_shadow_width(b1, 0, 0);
     lv_obj_set_style_border_width(b1, 0, 0);
     lv_obj_set_style_pad_all(b1, 0, 0);
 
-    lv_obj_t *gh = make_gh_icon(b1);
-    lv_obj_align(gh, LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_t *hist_ico = make_hist_icon(b1);
+    lv_obj_align(hist_ico, LV_ALIGN_LEFT_MID, 12, 0);
 
     lv_obj_t *t1 = lv_label_create(b1);
     tab_title[1] = t1;
-    lv_label_set_text(t1, "GITHUB OPS");
+    lv_label_set_text(t1, "HISTORY");
     lv_obj_set_style_text_font(t1, font(FONT_TITLE), 0);
     lv_obj_set_style_text_color(t1, text_dim(), 0);
-    lv_obj_align_to(t1, gh, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
-
-    lv_obj_t *repos = make_pill(b1, "2 REPOS", color_github(), opa_tint_14,
-                                false, green_tint());
-    lv_obj_align(repos, LV_ALIGN_RIGHT_MID, -10, 0);
+    lv_obj_align_to(t1, hist_ico, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
 
     lv_obj_add_event_cb(b1, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
-#endif /* GITHUB_TAB_ENABLED */
 
     /* --- underlines (header children; hidden unless active) --- */
     lv_obj_t *ul0 = lv_obj_create(header);
@@ -400,18 +483,16 @@ static void build_header(lv_obj_t *scr)
     lv_obj_clear_flag(ul0, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     tab_underline[0] = ul0;
 
-#if GITHUB_TAB_ENABLED
     lv_obj_t *ul1 = lv_obj_create(header);
-    lv_obj_set_size(ul1, 234, 3);
+    lv_obj_set_size(ul1, 156, 3);
     lv_obj_set_pos(ul1, 278, 49);
-    lv_obj_set_style_bg_color(ul1, color_github(), 0);
+    lv_obj_set_style_bg_color(ul1, solar_amber(), 0);
     lv_obj_set_style_bg_opa(ul1, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(ul1, 0, 0);
     lv_obj_set_style_border_width(ul1, 0, 0);
     lv_obj_clear_flag(ul1, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(ul1, LV_OBJ_FLAG_HIDDEN);
     tab_underline[1] = ul1;
-#endif /* GITHUB_TAB_ENABLED */
 
     /* --- right cluster: signal bars, clock --- */
     static const uint8_t bar_h[3] = {6, 10, 14};
@@ -657,9 +738,370 @@ static void apply_chart(const float kwh[N_BUCKETS])
  * now-line and solar updates). Call under the LVGL adapter lock. */
 void dashboard_ui_set_chart(const float kwh[N_BUCKETS])
 {
+    s_chart_ever_set = true;
     for (int i = 0; i < N_BUCKETS; i++)
         s_pend_chart[i] = (kwh && kwh[i] >= 0.0f) ? kwh[i] : -1.0f;
     s_pend_chart_pending = true;
+}
+
+/* Public setter: buffers only — same coalescing contract as
+ * dashboard_ui_set_solar (applied on the 1 Hz tick while the History
+ * tab is visible; re-applied on tab/mode switches). Negative entries
+ * mean "not recorded". Call under the LVGL adapter lock. */
+void dashboard_ui_set_history(const float days_kwh[30], const float weeks_kwh[26])
+{
+    for (int i = 0; i < N_HIST_DAYS; i++)
+        s_hist_days[i] = (days_kwh && days_kwh[i] >= 0.0f)
+                           ? days_kwh[i] : -1.0f;
+    for (int i = 0; i < N_HIST_WEEKS; i++)
+        s_hist_weeks[i] = (weeks_kwh && weeks_kwh[i] >= 0.0f)
+                           ? weeks_kwh[i] : -1.0f;
+    s_hist_pending = true;
+}
+
+/* ------------------------------------------------------------------ */
+/* history tab                                                         */
+/* ------------------------------------------------------------------ */
+static const char *const MONTH_ABBR[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
+/* `days_back` calendar days before `today`, local time, hour pinned to
+ * noon so a DST fold can't shift the result across a date boundary.
+ * mktime normalizes tm_mday/tm_mon/tm_year in place. */
+static struct tm local_date_offset(const struct tm *today, int days_back)
+{
+    struct tm t = *today;
+    t.tm_mday -= days_back;
+    t.tm_hour = 12;
+    t.tm_min = 0;
+    t.tm_sec = 0;
+    (void)mktime(&t);
+    return t;
+}
+
+static void style_mode_btn(int i, bool active)
+{
+    lv_obj_set_style_bg_color(s_hist_mode_btn[i], amber_tint(), 0);
+    lv_obj_set_style_bg_opa(s_hist_mode_btn[i],
+                            active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(s_hist_mode_btn[i],
+                                  active ? solar_amber() : border(), 0);
+    lv_obj_set_style_border_width(s_hist_mode_btn[i], 1, 0);
+    lv_obj_set_style_text_color(s_hist_mode_lbl[i],
+                                active ? solar_amber() : text_dim(), 0);
+    draw_mode_icon(s_hist_mode_icon[i], i == 1,
+                   active ? solar_amber() : text_dim());
+}
+
+/* Internal: applies the buffered history state — bars, axes, toggle
+ * chrome and summary cards — for the active mode. Called at build
+ * (empty default), by the 1 Hz coalesce timer when on the history tab,
+ * and immediately on tab / mode switches. */
+static void apply_history(void)
+{
+    if (!s_hist_bar[0]) return;   /* init not run yet */
+
+    const bool daily = (hist_mode == 0);
+    const float *v = daily ? s_hist_days : s_hist_weeks;
+    const int n = hist_n();
+    const int last = n - 1;
+
+    /* mode chrome */
+    lv_label_set_text(s_hist_title_lbl, daily
+        ? "SOLAR GENERATION - 30 DAYS" : "SOLAR GENERATION - 26 WEEKS");
+    lv_label_set_text(s_hist_total_title_lbl, daily
+        ? "30 DAY TOTAL" : "26 WEEK TOTAL");
+    lv_label_set_text(s_hist_best_title_lbl, daily
+        ? "BEST DAY" : "BEST WEEK");
+    /* Toggle chrome only changes with the mode — restyle (and re-rasterize
+     * the 12x12 canvas icons) on mode switches, not on every 1 Hz apply. */
+    static int styled_mode = -1;
+    if (styled_mode != hist_mode) {
+        for (int i = 0; i < 2; i++) style_mode_btn(i, i == hist_mode);
+        styled_mode = hist_mode;
+    }
+
+    /* window stats */
+    float peak = 0.0f, total = 0.0f;
+    int count = 0, best = -1;
+    for (int i = 0; i < n; i++) {
+        if (v[i] >= 0.0f) {
+            count++;
+            total += v[i];
+            if (v[i] > peak) { peak = v[i]; best = i; }
+        }
+    }
+    /* all-zero window (e.g. fresh install, before sunrise): the max never
+     * beats peak 0.0, so anchor BEST to the live period — otherwise the
+     * date label would render last - (-1) = 30 days / 26 weeks in the past */
+    if (count > 0 && best < 0) best = last;
+    float ymax = hist_chart_ymax(peak);
+
+    /* pooled bars: completed periods amber gradient, live period green */
+    for (int i = 0; i < N_HIST_BARS; i++) {
+        lv_obj_t *b = s_hist_bar[i];
+        if (i >= n || v[i] < 0.0f) {   /* unused slot / not recorded */
+            lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_set_width(b, hist_bar_w());
+        lv_obj_set_x(b, hist_bar_left(i));
+        if (i == last) {               /* today / current week: live */
+            lv_obj_set_style_bg_color(b, color_yield(), 0);
+            lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_NONE, 0);
+        } else {                        /* completed period */
+            lv_obj_set_style_bg_color(b, yellow(), 0);
+            lv_obj_set_style_bg_grad_color(b, color_power(), 0);
+            lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_VER, 0);
+        }
+        int h = (int)(v[i] / ymax * (float)PLOT_H + 0.5f);
+        if (h < 2) h = 2;               /* visible stub at 0.0 kWh */
+        if (h > PLOT_H) h = PLOT_H;
+        lv_obj_set_height(b, h);
+        lv_obj_set_y(b, PAD_T + PLOT_H - h);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /* y-axis labels (4 exact intervals, integers in both modes) */
+    for (int k = 0; k < N_YLBL; k++) {
+        float val = ymax * (float)k / 4.0f;
+        char yl[10];
+        if (val == floorf(val)) snprintf(yl, sizeof(yl), "%d", (int)val);
+        else                     snprintf(yl, sizeof(yl), "%.1f", val);
+        lv_label_set_text(s_hist_y_lbl[k], yl);
+    }
+
+    /* dates anchor on the wall clock (RTC synced from the pushed epoch;
+     * see push_client) */
+    time_t now = time(nullptr);
+    struct tm tmbuf;
+    localtime_r(&now, &tmbuf);
+    struct tm today = tmbuf;
+    /* Monday of the current local Mon-Sun week (tm_wday: Sunday = 0) */
+    struct tm monday = local_date_offset(&today,
+        today.tm_wday == 0 ? 6 : today.tm_wday - 1);
+    /* The pushed epoch is the board's ONLY time source, so before the
+     * first push line the clock still reads the epoch — rendering date
+     * labels then would show 1969/1970. Show "--" until the clock is
+     * plausibly synced; values/coverage are clock-independent and stay. */
+    const bool clock_ok = tmbuf.tm_year + 1900 >= 2020;
+
+    /* x-axis labels: every 5th index + the live period */
+    static const int XIDX_D[N_HIST_XLBL] = {0, 5, 10, 15, 20, 25, 29};
+    static const int XIDX_W[6]           = {0, 5, 10, 15, 20, 25};
+    const int *xidx = daily ? XIDX_D : XIDX_W;
+    const int nx = daily ? N_HIST_XLBL : 6;
+    for (int k = 0; k < N_HIST_XLBL; k++) {
+        lv_obj_t *l = s_hist_x_lbl[k];
+        if (k >= nx) {
+            lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        int idx = xidx[k];
+        char xl[12];
+        if (idx == last) {
+            snprintf(xl, sizeof(xl), "%s", daily ? "Today" : "This wk");
+        } else if (!clock_ok) {
+            snprintf(xl, sizeof(xl), "--");   /* pre-clock-sync gap */
+        } else if (daily) {
+            struct tm t = local_date_offset(&today, last - idx);
+            snprintf(xl, sizeof(xl), "%d/%d", t.tm_mon + 1, t.tm_mday);
+        } else {
+            struct tm t = local_date_offset(&monday, (last - idx) * 7);
+            snprintf(xl, sizeof(xl), "%d/%d", t.tm_mon + 1, t.tm_mday);
+        }
+        lv_label_set_text(l, xl);
+        lv_obj_clear_flag(l, LV_OBJ_FLAG_HIDDEN);
+        lv_point_t sz;
+        lv_txt_get_size(&sz, xl, font(FONT_SMALL),
+                        0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int cx = 14 + hist_bar_left(idx) + hist_bar_w() / 2;
+        lv_obj_set_pos(l, cx - sz.x / 2, 38 + PAD_T + PLOT_H + 7);
+    }
+
+    /* summary cards */
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%d / %d %s", count, n, daily ? "days" : "wks");
+    lv_label_set_text(s_hist_total_pill_lbl, buf);
+    if (count == 0) {
+        lv_label_set_text(s_hist_total_val_lbl, "--.-");
+        lv_label_set_text(s_hist_best_val_lbl, "--.-");
+        snprintf(buf, sizeof(buf), "Avg --.- kWh / %s", daily ? "day" : "wk");
+        lv_label_set_text(s_hist_total_avg_lbl, buf);
+        lv_label_set_text(s_hist_best_date_lbl, "No data yet");
+    } else {
+        snprintf(buf, sizeof(buf), "%.1f", total);
+        lv_label_set_text(s_hist_total_val_lbl, buf);
+        snprintf(buf, sizeof(buf), "%.1f", peak);
+        lv_label_set_text(s_hist_best_val_lbl, buf);
+        snprintf(buf, sizeof(buf), "Avg %.1f kWh / %s",
+                 total / count, daily ? "day" : "wk");
+        lv_label_set_text(s_hist_total_avg_lbl, buf);
+        if (!clock_ok) {
+            snprintf(buf, sizeof(buf), "--");
+        } else if (daily) {
+            struct tm t = local_date_offset(&today, last - best);
+            snprintf(buf, sizeof(buf), "%s %d", MONTH_ABBR[t.tm_mon], t.tm_mday);
+        } else {
+            struct tm t = local_date_offset(&monday, (last - best) * 7);
+            snprintf(buf, sizeof(buf), "Wk of %s %d",
+                     MONTH_ABBR[t.tm_mon], t.tm_mday);
+        }
+        lv_label_set_text(s_hist_best_date_lbl, buf);
+    }
+    /* value labels resize with text: re-run the unit alignment */
+    lv_obj_align_to(s_hist_total_unit_lbl, s_hist_total_val_lbl,
+                    LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
+    lv_obj_align_to(s_hist_best_unit_lbl, s_hist_best_val_lbl,
+                    LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
+}
+
+static void build_history_summary_cards(lv_obj_t *parent)
+{
+    /* left: window total (accent + unit in yield green) */
+    lv_obj_t *card = make_panel(parent, 380, 132);
+    lv_obj_set_pos(card, 12, 10);
+    card_accent(card, color_yield());
+
+    s_hist_total_title_lbl = make_label(card, "30 DAY TOTAL",
+                                        FONT_BODY, text_dim(), 20, 10);
+    lv_obj_t *pill = make_pill(card, "0 / 30 days", solar_amber(), opa_tint_14,
+                               false, amber_tint());
+    lv_obj_align(pill, LV_ALIGN_TOP_RIGHT, -12, 8);
+    s_hist_total_pill_lbl = lv_obj_get_child(pill, 0);
+
+    s_hist_total_val_lbl = make_label(card, "--.-", FONT_HERO, text(), 20, 36);
+    s_hist_total_unit_lbl = make_label(card, "kWh", FONT_TITLE,
+                                       color_yield(), 0, 0);
+    lv_obj_align_to(s_hist_total_unit_lbl, s_hist_total_val_lbl,
+                    LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
+
+    lv_obj_t *tri = make_tri(card, green(), 10, 8);
+    lv_obj_align(tri, LV_ALIGN_BOTTOM_LEFT, 20, -12);
+    s_hist_total_avg_lbl = make_label(card, "Avg --.- kWh / day",
+                                      FONT_BODY, green(), 0, 0);
+    lv_obj_align_to(s_hist_total_avg_lbl, tri, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
+
+    /* right: best day / best week (accent + unit in amber) */
+    lv_obj_t *card2 = make_panel(parent, 384, 132);
+    lv_obj_set_pos(card2, 404, 10);
+    card_accent(card2, solar_amber());
+
+    s_hist_best_title_lbl = make_label(card2, "BEST DAY",
+                                       FONT_BODY, text_dim(), 20, 10);
+    s_hist_best_val_lbl = make_label(card2, "--.-", FONT_HERO, text(), 20, 36);
+    s_hist_best_unit_lbl = make_label(card2, "kWh", FONT_TITLE,
+                                       solar_amber(), 0, 0);
+    lv_obj_align_to(s_hist_best_unit_lbl, s_hist_best_val_lbl,
+                    LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
+
+    lv_obj_t *tri2 = make_tri(card2, green(), 10, 8);
+    lv_obj_align(tri2, LV_ALIGN_BOTTOM_LEFT, 20, -12);
+    s_hist_best_date_lbl = make_label(card2, "No data yet",
+                                      FONT_BODY, green(), 0, 0);
+    lv_obj_align_to(s_hist_best_date_lbl, tri2, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
+}
+
+static void build_history_chart_card(lv_obj_t *parent)
+{
+    lv_obj_t *card = make_panel(parent, 776, 266);
+    lv_obj_set_pos(card, 12, 154);
+
+    s_hist_title_lbl = make_label(card, "SOLAR GENERATION - 30 DAYS",
+                                  FONT_TITLE, text(), 18, 10);
+
+    /* Daily / Weekly mode toggle, top-right (weekly rightmost) */
+    static const char *const MTXT[2] = {"DAILY", "WEEKLY"};
+    static const int MW[2] = {84, 94};   /* DAILY, WEEKLY */
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = lv_btn_create(card);
+        s_hist_mode_btn[i] = b;
+        lv_obj_set_size(b, MW[i], 26);
+        lv_obj_set_pos(b, 776 - 12 - MW[1] - (i == 0 ? MW[0] + 8 : 0), 8);
+        lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_t *icon = lv_canvas_create(b);
+        s_hist_mode_icon[i] = icon;
+        lv_obj_set_pos(icon, 8, 7);
+        lv_obj_clear_flag(icon, LV_OBJ_FLAG_CLICKABLE);
+        draw_mode_icon(icon, i == 1, text_dim());   /* sets the buffer AND
+            * the widget size, so the label aligns against real geometry */
+        lv_obj_t *l = lv_label_create(b);
+        s_hist_mode_lbl[i] = l;
+        lv_label_set_text(l, MTXT[i]);
+        lv_obj_set_style_text_font(l, font(FONT_BODY), 0);
+        lv_obj_align_to(l, icon, LV_ALIGN_OUT_RIGHT_MID, 5, 0);
+        lv_obj_add_event_cb(b, hist_mode_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)i);
+    }
+
+    /* plot container: same box & grid as the solar chart */
+    lv_obj_t *plot = lv_obj_create(card);
+    lv_obj_set_size(plot, CH_W, CH_H);
+    lv_obj_set_pos(plot, 14, 38);
+    lv_obj_set_style_pad_all(plot, 0, 0);
+    lv_obj_set_style_bg_opa(plot, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(plot, 0, 0);
+    lv_obj_set_style_radius(plot, 0, 0);
+    lv_obj_clear_flag(plot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    for (int k = 1; k < N_YLBL; k++) {
+        make_dash(plot, grid(), 1, PAD_L,
+                  PAD_T + PLOT_H - k * PLOT_H / 4, PLOT_W, 0, 3, 5);
+    }
+    lv_obj_t *base = lv_obj_create(plot);
+    lv_obj_set_size(base, PLOT_W, 1);
+    lv_obj_set_pos(base, PAD_L, PAD_T + PLOT_H);
+    lv_obj_set_style_pad_all(base, 0, 0);
+    lv_obj_set_style_bg_color(base, border(), 0);
+    lv_obj_set_style_bg_opa(base, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(base, 0, 0);
+    lv_obj_set_style_border_width(base, 0, 0);
+    lv_obj_clear_flag(base, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    /* pooled bars (start in Daily geometry; apply_history restyles) */
+    for (int i = 0; i < N_HIST_BARS; i++) {
+        lv_obj_t *b = lv_obj_create(plot);
+        lv_obj_set_size(b, HIST_BAR_W_D, 0);
+        lv_obj_set_pos(b, hist_bar_left(i), PAD_T + PLOT_H);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_radius(b, 3, 0);
+        lv_obj_set_style_bg_color(b, yellow(), 0);
+        lv_obj_set_style_bg_grad_color(b, color_power(), 0);
+        lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(b, 0, 0);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+        s_hist_bar[i] = b;
+    }
+
+    /* y-axis labels (card children, left gutter, right-aligned) */
+    for (int k = 0; k < N_YLBL; k++) {
+        lv_obj_t *l = lv_label_create(card);
+        lv_obj_set_style_text_font(l, font(FONT_BODY), 0);
+        lv_obj_set_style_text_color(l, text_faint(), 0);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_size(l, 30, LV_SIZE_CONTENT);
+        lv_obj_set_pos(l, 14 + PAD_L - 36,
+                       38 + PAD_T + PLOT_H - k * PLOT_H / 4 - 7);
+        s_hist_y_lbl[k] = l;
+    }
+
+    /* x-axis labels: 7 reusable objects, positioned per apply */
+    for (int k = 0; k < N_HIST_XLBL; k++) {
+        lv_obj_t *l = lv_label_create(card);
+        lv_obj_set_style_text_font(l, font(FONT_SMALL), 0);
+        lv_obj_set_style_text_color(l, text_faint(), 0);
+        lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+        s_hist_x_lbl[k] = l;
+    }
+
+    /* pre-data state: empty grid with the daily 0..4 kWh labels */
+    apply_history();
 }
 
 /* ------------------------------------------------------------------ */
@@ -708,17 +1150,25 @@ static void coalesce_timer_cb(lv_timer_t *)
     strftime(buf, sizeof(buf), "%H:%M:%S", &tmbuf);
     lv_label_set_text(clock_label, buf);
 
-    update_now_line();
-
-    if (s_pend_solar.pending) {
-        apply_solar(s_pend_solar.watts_now, s_pend_solar.wh_today,
-                    s_pend_solar.watts_peak, s_pend_solar.wh_7day,
-                    s_pend_solar.updated);
-        s_pend_solar.pending = false;
+    /* full-refresh RGB: only pay for what is on screen — the hidden
+     * tab's widgets don't dirty anything, and its updates land on the
+     * next switch (select_tab re-applies). The now-line is Solar's. */
+    if (sel_tab == 0) {
+        update_now_line();
+        if (s_pend_solar.pending) {
+            apply_solar(s_pend_solar.watts_now, s_pend_solar.wh_today,
+                        s_pend_solar.watts_peak, s_pend_solar.wh_7day,
+                        s_pend_solar.updated);
+            s_pend_solar.pending = false;
+        }
+        if (s_pend_chart_pending) {
+            apply_chart(s_pend_chart);
+            s_pend_chart_pending = false;
+        }
     }
-    if (s_pend_chart_pending) {
-        apply_chart(s_pend_chart);
-        s_pend_chart_pending = false;
+    if (sel_tab == 1 && s_hist_pending) {
+        apply_history();
+        s_hist_pending = false;
     }
     if (s_pend_link.pending) {
         if (s_link_pill) {
@@ -736,6 +1186,11 @@ void dashboard_ui_init(void)
     lv_obj_t *scr = lv_scr_act();
     lv_obj_set_style_bg_color(scr, background(), 0);
 
+    /* history buffers start as "nothing recorded" — the zero-init would
+     * otherwise read as 30 zero-kWh days until the first push line */
+    for (int i = 0; i < N_HIST_DAYS; i++)  s_hist_days[i] = -1.0f;
+    for (int i = 0; i < N_HIST_WEEKS; i++) s_hist_weeks[i] = -1.0f;
+
     build_header(scr);
 
     panel_solar = lv_obj_create(scr);
@@ -746,22 +1201,19 @@ void dashboard_ui_init(void)
     lv_obj_set_style_pad_all(panel_solar, 0, 0);
     lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_SCROLLABLE);
 
-#if GITHUB_TAB_ENABLED
-    panel_github = lv_obj_create(scr);
-    lv_obj_set_size(panel_github, 800, 428);
-    lv_obj_set_pos(panel_github, 0, 52);
-    lv_obj_set_style_bg_opa(panel_github, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(panel_github, 0, 0);
-    lv_obj_set_style_pad_all(panel_github, 0, 0);
-    lv_obj_clear_flag(panel_github, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(panel_github, LV_OBJ_FLAG_HIDDEN);
-#endif
+    panel_history = lv_obj_create(scr);
+    lv_obj_set_size(panel_history, 800, 428);
+    lv_obj_set_pos(panel_history, 0, 52);
+    lv_obj_set_style_bg_opa(panel_history, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(panel_history, 0, 0);
+    lv_obj_set_style_pad_all(panel_history, 0, 0);
+    lv_obj_clear_flag(panel_history, LV_OBJ_FLAG_SCROLLABLE);
 
     build_power_card(panel_solar);
     build_yield_card(panel_solar);
     build_chart_card(panel_solar);
-
-    /* GitHub tab intentionally empty (design only) */
+    build_history_summary_cards(panel_history);
+    build_history_chart_card(panel_history);
 
     select_tab(0);
     lv_timer_create(coalesce_timer_cb, 1000, NULL);
@@ -770,14 +1222,17 @@ void dashboard_ui_init(void)
 /* switch tabs programmatically (used by the host simulator; harmless on HW) */
 void dashboard_ui_select_tab(int idx)
 {
-    if (idx == 0 || (GITHUB_TAB_ENABLED && idx == 1)) select_tab(idx);
+    if (idx == 0 || idx == 1) select_tab(idx);
 }
 
-/* data layer hook — the GitHub tab is empty, so keep the value console-side */
-void dashboard_ui_set_pr_count(uint32_t count, const char *note)
+/* switch the history chart between Daily (mode=0) and Weekly (mode=1);
+ * host simulator / tests — on the device the toggle buttons drive it */
+void dashboard_ui_set_history_mode(int mode)
 {
-    (void)count;
-    (void)note;
+    if (mode != 0 && mode != 1) return;
+    if (mode == hist_mode) return;
+    hist_mode = mode;
+    apply_history();
 }
 
 /* link-state hook from push_client: up=true hides the pill (stream live),
@@ -797,6 +1252,7 @@ void dashboard_ui_set_solar(uint32_t watts_now, uint32_t wh_today,
                              uint32_t watts_peak, uint32_t wh_7day,
                              const char *updated)
 {
+    s_solar_ever_set = true;
     s_pend_solar.watts_now  = watts_now;
     s_pend_solar.wh_today   = wh_today;
     s_pend_solar.watts_peak = watts_peak;

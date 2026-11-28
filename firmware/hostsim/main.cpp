@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "dashboard_ui.h"
 
@@ -127,6 +128,13 @@ static const char *cls_name(const lv_obj_class_t *c)
 
 int main(int argc, char **argv)
 {
+    /* Pin the timezone as well: the History tab derives its date labels
+     * (x-axis, BEST DAY/WEEK) from localtime, so screenshots must not
+     * depend on the machine they are taken on. The pinned epoch below is
+     * 2026-11-15 14:35:00 America/Los_Angeles. */
+    setenv("TZ", "America/Los_Angeles", 1);
+    tzset();
+
     lv_init();
 
     SDL_Init(SDL_INIT_VIDEO);
@@ -169,7 +177,30 @@ int main(int argc, char **argv)
         dashboard_ui_set_solar(2400, 15700, 4900, 138500, "02:35 PM");
     }
 
-    pump_frames(40);
+    /* 30-day / 26-week history sample consistent with the pinned date
+     * (2026-11-15, a Sunday): a few missing days (-1), today partial =
+     * 15.7 kWh live (matches the solar tab), and a partially-recorded
+     * set of weeks with the live Mon-Sun week on the right edge */
+    {
+        static const float days[30] = {
+            18.2f, 21.4f, 16.9f, -1.0f, 22.1f, 24.8f, 19.3f, 15.7f,
+            23.6f, 25.1f, -1.0f, 20.8f, 17.5f, 22.9f, 26.4f, 24.0f,
+            19.8f, 21.7f, 23.2f, -1.0f, 18.6f, 20.3f, 25.7f, 24.9f,
+            22.5f, 19.1f, 17.8f, 21.2f, 23.9f, 15.7f,
+        };
+        float weeks[26];
+        for (int i = 0; i < 26; i++) weeks[i] = -1.0f;
+        static const float wk[11] = { 96.4f, 118.2f, 104.7f, 88.3f, 121.6f,
+                                     112.9f, 99.5f, 84.1f, 108.8f, 115.4f,
+                                     101.2f };
+        for (int i = 0; i < 11; i++) weeks[14 + i] = wk[i];
+        weeks[25] = 145.1f;   /* current (partial) Mon-Sun week, live */
+        dashboard_ui_set_history(days, weeks);
+    }
+
+    /* 100 frames x 15 ms = 1.5 s: guarantees the 1 Hz coalesce timer
+     * fires at least once so the buffered data lands on screen */
+    pump_frames(100);
 
     if (argc > 1) dump_tree(lv_scr_act(), 0);
 
@@ -179,6 +210,10 @@ int main(int argc, char **argv)
     dashboard_ui_select_tab(1);
     pump_frames(10);
     dump_fb("hostsim/out_tab2.raw");
+
+    dashboard_ui_set_history_mode(1);
+    pump_frames(10);
+    dump_fb("hostsim/out_tab3.raw");
 
     SDL_Quit();
     printf("done\n");

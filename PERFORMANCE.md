@@ -313,6 +313,18 @@ sleeps between one render per second and yields the rest is arguably
 already at a defensible endpoint. Steps 2–3 are about reclaiming headroom
 for a future bus user, not about rescuing anything broken today.
 
+**History tab (2026-11-28) — the floor is preserved.** The second tab
+(HISTORY, `spec-history-tab.md`) keeps the coalesce contract and makes it
+tab-aware: `dashboard_ui_set_history` is buffer-only like every setter;
+the 1 Hz timer applies `apply_solar`/`apply_chart`/`update_now_line` only
+when the Solar tab is visible and `apply_history` only when the History
+tab is visible (LVGL skips invalidation on hidden-object children anyway,
+but the guards also skip the work); a tab switch or a Daily/Weekly toggle
+re-applies the latest buffered data in that single incoming frame, so no
+panel is ever stale and no extra frame is ever scheduled. Net per-second
+invalidation count at rest: unchanged (one per second, whatever tab is
+showing).
+
 ---
 
 ## Appendix: files that matter
