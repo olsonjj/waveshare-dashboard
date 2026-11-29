@@ -25,6 +25,7 @@
 #include "esp_lv_adapter_arduino.h"
 #include "dashboard_ui.h"
 #include "fw_version.h"
+#include "ota_board.h"
 #include "push_client.h"
 
 using namespace esp_panel::drivers;
@@ -108,6 +109,10 @@ void setup()
     Serial.printf("[s4] adapter started\n");
 
 #ifndef DBG1_NO_WIFI
+    /* OTA first: binds the receiver's seams (flash writer, SHA-256,
+     * reboot) and reads the running partition's pending-verify state,
+     * before the push client exists to feed it lines. */
+    ota_board_init();
     push_client_init();
 #else
     Serial.println("[dbg1] data layer disabled (glitch experiment)\n");

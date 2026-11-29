@@ -59,4 +59,21 @@ void dashboard_ui_set_history_mode(int mode);
  *  lock held. */
 void dashboard_ui_set_link(bool up);
 
+/** OTA header pill states (specs/spec-ota.md "Board UI": a minimal
+ *  transfer indicator + reboot notice — no new tab, no new screen).
+ *  The pill sits right of the HISTORY tab, additive to the header;
+ *  when the NETWORK LOST pill is visible (mid-transfer socket drop)
+ *  the OTA pill is suppressed — link-down wins (see coalesce_timer_cb). */
+#define DASH_OTA_HIDDEN 0
+#define DASH_OTA_ACTIVE 1 /* "UPDATE" while chunks are flowing */
+#define DASH_OTA_REBOOTING 2 /* the reboot notice just before restart */
+
+/** Show/hide/retask the header OTA pill (see the DASH_OTA_* states).
+ *  Edge-driven by push_client (only when the transfer state changes,
+ *  never on the 1 s path) and by the reboot adapter's notice.
+ *  Buffers only — applied by the 1 Hz coalesce timer (≤1 s latency),
+ *  in the same frame as other updates. Must be called with the LVGL
+ *  adapter lock held. */
+void dashboard_ui_set_ota(int state);
+
 #endif // DASHBOARD_UI_H

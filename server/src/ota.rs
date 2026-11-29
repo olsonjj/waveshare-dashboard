@@ -65,7 +65,7 @@ pub enum OtaMode {
 /// The verified release image the decision module offers. Built by
 /// `releases.rs` (fetch + SHA-256 verify) or loaded from its cache; the
 /// engine never offers bytes that did not come from here.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CachedRelease {
     /// Build identity the flashed binary will report in its next hello
     /// (`"<tag>-g<sha>"` — must match exactly, or the server would
@@ -269,6 +269,29 @@ fn b64_encode(data: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// session-level expectation: the identity-mismatch early warning
+// ---------------------------------------------------------------------------
+
+/// The operator-facing early warning of an identity-mismatch loop
+/// (spec-ota: exact-match versioning means a board that reported `done`
+/// MUST come back reporting exactly the release it accepted). The
+/// connection loop keeps the last `done` release identity alive across
+/// connections (same server session) and calls this on every hello:
+/// `None` while the board reports the expected build (or nothing is
+/// expected yet), a loud one-line operator log when it does not —
+/// e.g. the new image failed to boot, was rolled back, or the release
+/// identity composition is wrong (the server would re-offer forever
+/// and never converge; that loop is exactly what this surfaces).
+pub fn identity_mismatch_log(expected: &str, hello_fw: &str) -> Option<String> {
+    if expected == hello_fw {
+        return None;
+    }
+    Some(format!(
+        "[ota] IDENTITY MISMATCH: the board reported done for {expected} but its hello now says {hello_fw} — the update did not take (rollback? bad identity?). Watch for an offer/flash/reject loop."
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // decision engine
 // ---------------------------------------------------------------------------
 
@@ -413,6 +436,14 @@ impl OtaEngine {
         // holds the transfer and would reject a duplicate offer
         // (ota_receiver.h OTA_REJECT_IN_PROGRESS)
         if !resuming {
+            // spec user story 12: update progress visible in the server
+            // log — the transfer itself is otherwise silent until the
+            // board's `accepted` reply, so the offer is announced here.
+            // The resume path logs its own "resuming …" line above.
+            out.push(OtaEvent::Log(format!(
+                "[ota] offering {} to board on {}",
+                rel.fw, hello.fw
+            )));
             out.push(OtaEvent::Send(out_line(OutOp::Offer {
                 fw: &rel.fw,
                 size,
@@ -717,6 +748,12 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[1], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":0,\"b64\":\"MDEyMw==\"}}\n");
         assert_eq!(lines[2], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":4,\"b64\":\"NDU2Nw==\"}}\n");
+        // spec user story 12: the offer is announced in the operator log
+        // before the board's `accepted` reply arrives
+        assert_eq!(
+            logs(&events),
+            vec![format!("[ota] offering {REL_FW} to board on dev-27fba66-dirty")]
+        );
     }
 
     #[test]
@@ -931,6 +968,23 @@ mod tests {
         let events = eng.on_hello(&hello(REL_FW, None), 3000);
         assert!(sends(&events).is_empty());
         assert_eq!(logs(&events), vec![format!("[ota] board is current on {REL_FW}")]);
+    }
+
+    // ---- identity-mismatch early warning ----
+
+    #[test]
+    fn identity_mismatch_is_loud_only_when_the_done_release_is_not_reported() {
+        // the expected next build: quiet
+        assert!(identity_mismatch_log(REL_FW, REL_FW).is_none());
+        // the old build again (rollback / did not stick): loud
+        let log = identity_mismatch_log(REL_FW, "dev-27fba66-dirty").expect("loud on mismatch");
+        assert!(log.contains("IDENTITY MISMATCH"));
+        assert!(log.contains(REL_FW));
+        assert!(log.contains("dev-27fba66-dirty"));
+        // a different-than-expected new build is equally loud: only the
+        // exact release it accepted clears the expectation
+        let log = identity_mismatch_log(REL_FW, "v9.9.9-gdeadbee").expect("loud on mismatch");
+        assert!(log.contains("v9.9.9-gdeadbee"));
     }
 
     // ---- connection lifecycle ----

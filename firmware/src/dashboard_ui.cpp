@@ -229,6 +229,7 @@ static lv_obj_t *s_yield_7d_lbl = nullptr;    /* 7 Day Yield bottom stat (kWh) *
 static lv_obj_t *s_yield_unit_lbl = nullptr;  /* kWh unit; re-aligned each update */
 static lv_obj_t *s_power_upd_lbl = nullptr;  /* last-updated pill label */
 static lv_obj_t *s_link_pill = nullptr;      /* header NETWORK LOST pill */
+static lv_obj_t *s_ota_pill = nullptr;       /* header UPDATE/REBOOTING pill */
 
 /* ---- coalesced update buffers ---------------------------------------
  * Full-refresh RGB mode: EVERY invalidation costs a full 800x480 PSRAM
@@ -246,6 +247,7 @@ static struct {
 static bool s_pend_chart_pending;
 static float s_pend_chart[96];        /* -1.0f = no bar */
 static struct { bool pending; bool up; } s_pend_link;
+static struct { bool pending; int state; } s_pend_ota;
 
 /* history series (30 days / 26 Mon-Sun weeks, -1.0f = not recorded).
  * Doubles as the applied state: apply_history() reads them directly, so
@@ -507,6 +509,19 @@ static void build_header(lv_obj_t *scr)
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
+
+    /* --- OTA transfer pill (spec-ota "Board UI"): shown while chunks
+     * flow, text flips to the reboot notice just before the restart.
+     * Additive to the header budget: it lives in the free span right of
+     * the HISTORY tab (tab 1 ends at x=434). Its right edge (~x 530)
+     * WOULD overlap the NETWORK LOST pill's left edge (~x 500) in the
+     * one state both are true — a mid-transfer socket drop — so the
+     * coalesce timer applies link-down dominance: while NETWORK LOST
+     * is visible, this pill is suppressed (see coalesce_timer_cb). --- */
+    s_ota_pill = make_pill(header, "UPDATE", solar_amber(), opa_tint_14,
+                           true, amber_tint(), FONT_SMALL);
+    lv_obj_align(s_ota_pill, LV_ALIGN_LEFT_MID, 452, 0);
+    lv_obj_add_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
 
     /* --- network-lost alert pill: shown whenever the push link is down,
      * left of the (decorative) signal bars; hidden once LINKED --- */
@@ -1178,6 +1193,36 @@ static void coalesce_timer_cb(lv_timer_t *)
                 lv_obj_clear_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
         }
         s_pend_link.pending = false;
+        /* link-down wins over the OTA pill (see the OTA block below):
+        * re-apply the OTA pill under the new link state so a transfer
+        * that is still active reappears the moment the link does */
+        s_pend_ota.pending = true;
+    }
+    if (s_pend_ota.pending) {
+        if (s_ota_pill) {
+            /* Link-down dominance: the OTA pill ("UPDATE", right edge
+             * ~x 530) would overlap the NETWORK LOST pill's left edge
+             * (~x 500) in the one state both are true — a mid-transfer
+             * socket drop. The outage is the more urgent signal: while
+             * NETWORK LOST is visible the OTA pill is suppressed, and
+             * the buffered transfer state re-applies when the link
+             * comes back (forced above on every link transition). */
+            int state = s_pend_ota.state;
+            if (s_link_pill != nullptr &&
+                !lv_obj_has_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN))
+                state = DASH_OTA_HIDDEN;
+            if (state == DASH_OTA_HIDDEN) {
+                lv_obj_add_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                /* pill text is the state: UPDATE while a transfer is
+                 * active, REBOOTING as the pre-restart notice */
+                lv_label_set_text(lv_obj_get_child(s_ota_pill, 0),
+                                  state == DASH_OTA_REBOOTING
+                                      ? "REBOOTING" : "UPDATE");
+                lv_obj_clear_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        s_pend_ota.pending = false;
     }
 }
 
@@ -1243,6 +1288,17 @@ void dashboard_ui_set_link(bool up)
 {
     s_pend_link.pending = true;
     s_pend_link.up = up;
+}
+
+/* OTA pill hook (push_client + the reboot adapter): buffers the pill
+ * state (DASH_OTA_*). Edge-driven — callers only report transitions,
+ * never per-chunk — and applied by the 1 Hz coalesce timer like every
+ * other header change. Must be called with the LVGL adapter lock held
+ * (same contract as dashboard_ui_set_link). */
+void dashboard_ui_set_ota(int state)
+{
+    s_pend_ota.pending = true;
+    s_pend_ota.state = state;
 }
 
 /* Public setter: buffers only — applied by the 1 Hz coalesce timer, so

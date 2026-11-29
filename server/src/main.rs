@@ -15,8 +15,8 @@ use solar_push_server::buckets::{self, DayState};
 use solar_push_server::clock::local_parts;
 use solar_push_server::config;
 use solar_push_server::envoy::EnvoyClient;
-use solar_push_server::ota::OtaMode;
-use solar_push_server::push::{now_epoch, serve};
+use solar_push_server::ota::{OtaMode, OtaParams};
+use solar_push_server::push::{now_epoch, serve_with_ota, OtaServeState};
 use solar_push_server::releases;
 use solar_push_server::store;
 
@@ -65,10 +65,12 @@ fn main() {
     }
 
     // OTA startup: fetch / verify / cache the configured release and log
-    // it. The decision engine itself is wired into the connection loop in
-    // the next ticket; today this proves the fetch-verify-cache path runs
-    // beside everything else. Any failure only disables OTA for this run
-    // — the 1 s push stream is unaffected either way.
+    // it. The verified image is then wired into the connection loop: a
+    // board whose hello reports a different build is offered the update
+    // as paced base64 chunks on this same socket (spec-ota). Any fetch
+    // failure only disables OTA for this run — the 1 s push stream is
+    // unaffected either way.
+    let mut ota_serve: Option<OtaServeState> = None;
     if cfg.ota.enabled {
         let src = releases::ReleaseSource::from_config(&cfg.ota);
         let dir = releases::cache_dir(&cfg.db_path);
@@ -88,6 +90,10 @@ fn main() {
                     rel.sha256_hex,
                     rel.bytes.len()
                 );
+                ota_serve = Some(OtaServeState {
+                    params: OtaParams::from_config(&cfg.ota),
+                    release: Some(rel),
+                });
             }
             Err(e) => {
                 eprintln!("[ota] {e} — OTA unavailable this run; push stream continues")
@@ -159,7 +165,7 @@ fn main() {
         "[push] listening on 0.0.0.0:{} (board: PUSH_SERVER_HOST/PORT in secrets.h)",
         cfg.listen_port
     );
-    if let Err(e) = serve(listener, state) {
+    if let Err(e) = serve_with_ota(listener, state, ota_serve) {
         eprintln!("[push] accept loop failed: {e}");
         std::process::exit(1);
     }
