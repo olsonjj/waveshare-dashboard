@@ -17,13 +17,19 @@
 #include <Update.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <mbedtls/sha256.h>
 
 #include "dashboard_ui.h"
 #include "esp_display_panel.hpp"
 #include "esp_lv_adapter_arduino.h"
+#include "ota_otadata.h"
 #include "ota_receiver.h"
 #include "ota_selfcheck.h"
+
+/* Forward: the otadata lifecycle glue (defined below, before the
+ * pending-verify section) — the sink's commit tail calls it. */
+static void ota_otadata_arm_pending_verify(void);
 
 /* ---------- staging sink: PSRAM during the transfer, ONE flash pass
  * at the end (ticket 05) ---------- */
@@ -154,7 +160,23 @@ public:
         bool ok = Update.begin(used_) &&
                   Update.write(buf_, used_) == used_ &&
                   Update.end(true);
-        if (!ok) {
+        if (ok) {
+            /* Commit tail (ticket 08): Update.end(true) has just written
+             * the new image AND its otadata entry with state VALID — the
+             * prebuilt stack's install path, proved live to arm nothing
+             * (every install so far booted as already-valid, which is
+             * why a broken image could re-boot forever). Re-arm the
+             * validation lifecycle ourselves: flip the freshly written
+             * entry to PENDING_VERIFY + zero boot attempts through the
+             * pure otadata module, so the next boot genuinely runs the
+             * self-check, the boot-count fallback, and the give-up
+             * rollback. Still inside the dark window (one 4 KB erase +
+             * a 32-byte write, ~50 ms). A failure here is LOUD but not
+             * fatal: the image is flashed and will boot — it just boots
+             * with the pre-fix semantics (VALID at install, no
+             * self-check), which is how every install so far behaved. */
+            ota_otadata_arm_pending_verify();
+        } else {
             Serial.println("[ota] install: flash commit FAILED — discarding, no reboot");
             Update.abort();
         }
@@ -246,12 +268,196 @@ static void ota_board_log(const char* line)
     Serial.printf("%s\n", line);
 }
 
+/* ---------- otadata lifecycle (ticket 08: app-level rollback) ----------
+ *
+ * The prebuilt stack's install path writes the otadata entry state as
+ * VALID at install time, so its pending-verify/rollback chain never
+ * runs — proved live 2026-11-29: the step-3 drill re-booted a
+ * deliberately un-bootable image on every reset. The app therefore
+ * drives the lifecycle itself: the commit tail arms the fresh entry as
+ * PENDING_VERIFY, ota_board_init counts pending-verify boots, the
+ * self-check marks success VALID, and failure (never validating within
+ * the give-up window, or exhausting the boot attempts) marks INVALID —
+ * which makes even the plain bootloader fall back to the previous
+ * slot, because it selects the highest-seq entry that is CRC-valid and
+ * not INVALID/ABORTED (verified by disassembling the installed
+ * bootloader's ota_select_valid).
+ *
+ * The decisions are pure (src/ota_otadata.{h,cpp}, pinned by the
+ * native harness against the live-captured otadata fixture); this
+ * section is only the esp_partition glue — read the two 32-byte
+ * entries, patch in RAM, erase the 4 KB sector, write the entry back
+ * (nothing but the entry is ever non-erased in a sector — pinned by a
+ * fixture test — so a sector erase never loses anything). */
+
+static const esp_partition_t* otadata_partition(void)
+{
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                    ESP_PARTITION_SUBTYPE_DATA_OTA,
+                                    nullptr);
+}
+
+static bool otadata_read_entries(
+    uint8_t entries[][OTA_OTADATA_ENTRY_SIZE])
+{
+    const esp_partition_t* part = otadata_partition();
+    if (part == nullptr) return false;
+    for (size_t i = 0; i < OTA_OTADATA_ENTRIES; i++) {
+        if (esp_partition_read(part, i * OTA_OTADATA_SECTOR_SIZE,
+                               entries[i],
+                               OTA_OTADATA_ENTRY_SIZE) != ESP_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool otadata_write_entry(size_t index,
+                                 const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
+{
+    const esp_partition_t* part = otadata_partition();
+    if (part == nullptr) return false;
+    if (esp_partition_erase_range(part, index * OTA_OTADATA_SECTOR_SIZE,
+                                  OTA_OTADATA_SECTOR_SIZE) != ESP_OK) {
+        return false;
+    }
+    return esp_partition_write(part, index * OTA_OTADATA_SECTOR_SIZE,
+                               entry,
+                               OTA_OTADATA_ENTRY_SIZE) == ESP_OK;
+}
+
+/* Clear the ACTIVE entry's boot-attempt counter, keeping its state as
+ * read (used after mark-valid and before mark-invalid: the count only
+ * ever steers PENDING_VERIFY boots, but the ticket clears it so a
+ * retired entry never carries a stale count). Best-effort by design —
+ * callers log the failure and move on; the counter is a safety net,
+ * not a correctness requirement, once the state has moved. */
+static bool otadata_clear_boot_count(void)
+{
+    uint8_t entries[OTA_OTADATA_ENTRIES][OTA_OTADATA_ENTRY_SIZE];
+    if (!otadata_read_entries(entries)) return false;
+    int active = ota_otadata_active_index(entries, OTA_OTADATA_ENTRIES);
+    if (active == OTA_OTADATA_NO_ACTIVE) return false;
+    ota_otadata_patch(entries[active],
+                      ota_otadata_state(entries[active]), 0);
+    return otadata_write_entry((size_t)active, entries[active]);
+}
+
+/* Commit tail (called from the sink's commit, inside the dark window,
+ * right after Update.end(true) succeeded): flip the freshly written
+ * otadata entry — the active one, highest seq — to PENDING_VERIFY with
+ * zero boot attempts. On failure the install still happened and boots
+ * fine; it just boots with the pre-fix semantics (VALID at install),
+ * which is loud in the log because it means NO rollback safety for
+ * this one install. */
+static void ota_otadata_arm_pending_verify(void)
+{
+    uint8_t entries[OTA_OTADATA_ENTRIES][OTA_OTADATA_ENTRY_SIZE];
+    if (!otadata_read_entries(entries)) {
+        Serial.println("[ota] FAILED to arm PENDING_VERIFY (otadata "
+                       "unreadable) — image boots as VALID, no rollback "
+                       "safety this install");
+        return;
+    }
+    int active = ota_otadata_active_index(entries, OTA_OTADATA_ENTRIES);
+    if (active == OTA_OTADATA_NO_ACTIVE) {
+        Serial.println("[ota] FAILED to arm PENDING_VERIFY (no active "
+                       "otadata entry) — image boots as VALID, no rollback "
+                       "safety this install");
+        return;
+    }
+    ota_otadata_patch(entries[active], OTA_OTADATA_IMG_PENDING_VERIFY, 0);
+    if (!otadata_write_entry((size_t)active, entries[active])) {
+        Serial.println("[ota] FAILED to arm PENDING_VERIFY (otadata "
+                       "write failed) — image boots as VALID, no rollback "
+                       "safety this install");
+        return;
+    }
+    Serial.println("[ota] install armed as PENDING_VERIFY — the next "
+                   "boot must self-validate or it rolls back");
+}
+
 /* ---------- pending-verify state ---------- */
 
 /* True only when this boot's running partition is in the bootloader's
  * ESP_OTA_IMG_PENDING_VERIFY state (i.e. this image arrived via OTA and
  * has not yet proven itself). RAM-only, read once at boot. */
 static bool s_pending_verify = false;
+
+/* Boot-count fallback (ticket 08): the drill's hung image never reaches
+ * the self-check, so recovery is boot-count based. Every PENDING_VERIFY
+ * boot increments the active entry's counter (a flash byte that
+ * survives every reset kind — see ota_otadata.h); when the count
+ * reaches OTA_BOOT_ATTEMPTS_MAX the image is marked INVALID and the
+ * board reboots — the plain bootloader then picks the previous slot.
+ * A manual power-cycle and the WDT reset (ticket 07) both land here. */
+static void ota_boot_count_tick(void)
+{
+    uint8_t entries[OTA_OTADATA_ENTRIES][OTA_OTADATA_ENTRY_SIZE];
+    if (!otadata_read_entries(entries)) {
+        Serial.println("[ota] boot-counter: otadata unreadable — "
+                       "boot-count fallback DISABLED this boot");
+        return;
+    }
+    int active = ota_otadata_active_index(entries, OTA_OTADATA_ENTRIES);
+    if (active == OTA_OTADATA_NO_ACTIVE) {
+        Serial.println("[ota] boot-counter: no active otadata entry — "
+                       "boot-count fallback DISABLED this boot");
+        return;
+    }
+    if (ota_otadata_state(entries[active]) !=
+        OTA_OTADATA_IMG_PENDING_VERIFY) {
+        /* defensive: the running image reported PENDING_VERIFY but the
+         * active entry disagrees — do not touch flash on a confusing
+         * state (the self-check/give-up paths still run) */
+        Serial.println("[ota] boot-counter: active entry is not "
+                       "PENDING_VERIFY — leaving otadata alone");
+        return;
+    }
+
+    /* Saturating increment: a stale count at or above the threshold
+     * must never wrap 255 + 1 back to zero (which would print "boot 0 of
+     * 2" and skip the exhausted branch once). Unreachable via this
+     * path — every exhausted boot re-clears the counter before the mark
+     * — but a corrupt byte must not buy the image a fresh set of
+     * attempts either. */
+    uint8_t attempts = ota_otadata_boot_attempts(entries[active]);
+    attempts = (attempts >= OTA_BOOT_ATTEMPTS_MAX)
+                   ? OTA_BOOT_ATTEMPTS_MAX
+                   : (uint8_t)(attempts + 1);
+    ota_otadata_patch(entries[active], OTA_OTADATA_IMG_PENDING_VERIFY,
+                      attempts);
+    if (!otadata_write_entry((size_t)active, entries[active])) {
+        Serial.println("[ota] boot-counter: persist FAILED — "
+                       "boot-count fallback DISABLED this boot");
+        return;
+    }
+
+    if (attempts >= OTA_BOOT_ATTEMPTS_MAX) {
+        Serial.printf("[ota] %u pending-verify boots without validation "
+                      "— marking INVALID, rebooting to the previous "
+                      "slot\n", (unsigned)attempts);
+        /* clear the counter (best effort) then mark INVALID via the
+         * core's own call: it writes state 3 through the same full-entry
+         * read-modify-write (preserving our counter byte — verified in
+         * the prebuilt lib's disassembly), reboots on success, and —
+         * crucially — REFUSES instead of writing when no valid previous
+         * slot exists (first-ever-update edge), which keeps the otadata
+         * intact rather than leaving the board with nothing bootable */
+        otadata_clear_boot_count();
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+        /* reached only if the mark was refused: stay up, keep the
+         * self-check armed — this image may be healthy (owner power
+         * cycles) even though it keeps failing to validate */
+        Serial.println("[ota] rollback REFUSED (no valid previous "
+                       "slot?) — staying up, self-check still armed");
+        return;
+    }
+
+    Serial.printf("[ota] pending-verify boot %u of %u — validates after "
+                  "link + sustained stream, or rolls back\n",
+                  (unsigned)attempts, (unsigned)OTA_BOOT_ATTEMPTS_MAX);
+}
 
 void ota_board_init(void)
 {
@@ -265,33 +471,85 @@ void ota_board_init(void)
         s_pending_verify = true;
         Serial.println("[ota] booted in PENDING_VERIFY — will mark valid "
                        "after link + sustained clean stream");
+        /* count this boot toward the rollback threshold (ticket 08);
+         * runs here — as early as setup() reaches us — so any hang
+         * after this point still gets counted on the next reset */
+        ota_boot_count_tick();
     }
 }
+
+/* Give-up window bookkeeping (ticket 08): the clock starts at the
+ * pump's first tick (seconds after boot, once push_client is ticking)
+ * and measures the WHOLE validation attempt — linked or not, since a
+ * broken image that can never link is the prime give-up case.
+ * millis()==0 cannot occur at a first tick here (setup is long over);
+ * 0 doubles as the "pump has not run yet" sentinel (ota_selfcheck.h).
+ * s_selfcheck_giveup_done latches after a REFUSED mark-invalid so a
+ * refused board does not erase/write otadata on every ~100 ms tick. */
+static uint32_t s_selfcheck_first_tick_ms = 0;
+static bool s_selfcheck_giveup_done = false;
 
 void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
                               uint32_t last_line_ms)
 {
-    if (!s_pending_verify || !linked) return;
+    if (!s_pending_verify) return;
 
-    if (!ota_selfcheck_valid_due(millis(), linked_since_ms, last_line_ms))
-        return;
-
-    /* The image has linked and received a sustained clean stream
-     * (ota_selfcheck's ~60 s window): commit it. If this never runs —
-     * a broken image that cannot link or hold the stream — nothing
-     * here fires, the partition stays pending-verify, and the
-     * bootloader rolls back to the previous slot on the next reset:
-     * the spec's "a bad update can never brick the board" story. */
-    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-    if (err == ESP_OK) {
-        Serial.println("[ota] image self-validated — marked valid "
-                       "(rollback cancelled)");
-    } else {
-        Serial.printf("[ota] mark-valid failed: %d — rollback stays armed\n",
-                      (int)err);
-        return;   /* retry on a later tick */
+    if (s_selfcheck_first_tick_ms == 0) {
+        s_selfcheck_first_tick_ms = millis();
     }
-    s_pending_verify = false;
+
+    /* The success path: the image has linked and received a sustained
+     * clean stream (ota_selfcheck's ~60 s window) — commit it. An
+     * image that never gets here is caught by the app-level machinery
+     * instead (ticket 08; the prebuilt bootloader's own rollback was
+     * proved inert): the give-up window below, or the boot-attempt
+     * counter on the next reset — the spec's "a bad update can never
+     * brick the board" story. */
+    if (linked &&
+        ota_selfcheck_valid_due(millis(), linked_since_ms, last_line_ms)) {
+        esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err == ESP_OK) {
+            Serial.println("[ota] image self-validated — marked valid "
+                           "(rollback cancelled)");
+        } else {
+            Serial.printf("[ota] mark-valid failed: %d — rollback stays armed\n",
+                          (int)err);
+            return;   /* retry on a later tick */
+        }
+        /* Clear the boot-attempt counter (ticket 08): the core's
+         * mark-valid rewrites the FULL entry (our label-region counter
+         * byte is preserved, not erased — verified in the prebuilt
+         * lib's disassembly), so the count would otherwise linger. It
+         * could never matter once the state is VALID — the counter only
+         * steers PENDING_VERIFY boots — but a retired entry with a
+         * stale count is a trap for the next reader of these bytes. */
+        if (!otadata_clear_boot_count()) {
+            Serial.println("[ota] boot-counter clear FAILED (harmless — "
+                           "state is VALID; logged for the runbook)");
+        }
+        s_pending_verify = false;
+        return;
+    }
+
+    /* The bounded give-up: a PENDING_VERIFY image that has run longer
+     * than OTA_SELFCHECK_GIVEUP_MS without validating (linked but
+     * never holding the stream, or never linking at all) is marked
+     * INVALID and rebooted — the plain bootloader then falls back to
+     * the previous slot. Safe-biased by design (spec): a good image
+     * behind a longer outage rolls back too, and the server re-offers. */
+    if (!s_selfcheck_giveup_done &&
+        ota_selfcheck_giveup_due(millis(), s_selfcheck_first_tick_ms)) {
+        Serial.println("[ota] image never validated in the window — "
+                       "marking INVALID, rebooting to the previous slot");
+        otadata_clear_boot_count();   /* best effort, before the mark */
+        /* reboots on success; REFUSES (no write) when no valid previous
+         * slot exists — see ota_boot_count_tick's comment */
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+        Serial.println("[ota] rollback REFUSED (no valid previous "
+                       "slot?) — staying up, self-check stays armed");
+        s_selfcheck_giveup_done = true;   /* one attempt: no per-tick
+                                             erase/write retry loop */
+    }
 }
 
 void ota_board_reboot_pump(void)

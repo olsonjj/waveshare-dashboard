@@ -6,6 +6,12 @@
  */
 #include "ota_selfcheck.h"
 
+bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms)
+{
+    if (first_pump_ms == 0) return false;   /* pump has not run yet */
+    return now_ms - first_pump_ms >= OTA_SELFCHECK_GIVEUP_MS;
+}
+
 bool ota_selfcheck_valid_due(uint32_t now_ms, uint32_t linked_since_ms,
                              uint32_t last_line_ms)
 {

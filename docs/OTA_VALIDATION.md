@@ -9,17 +9,45 @@ observations** that make it a pass. Server-side decisions, the receiver
 state machine, the wire shapes, pacing, resume, and backoff are already
 covered by the host test suites (`just test`, `just test-fw`); this
 document covers what only the hardware can prove: real flash writes,
-the real bootloader rollback, the real radio under pacing, and the real
-panel under a live transfer.
+the real app-level rollback (ticket 08: the board drives the pending-
+verify → self-check → mark-valid/invalid lifecycle itself — the
+prebuilt stack's installs land VALID so its own rollback never ran),
+the real radio under pacing, and the real panel under a live transfer.
 
 ## Ground rules
 
 - The board **never polls and never fetches**: every byte arrives on
   the push socket it already holds. If any step seems to need a board-
   side URL pull or a second connection, something is wrong — stop.
-- The board's OTA state is **RAM-only**. Power-cycling mid-transfer
-  discards the transfer (the next session starts from byte zero);
-  in-session socket drops resume from the reported offset.
+- The board's OTA **transfer** state is **RAM-only**. Power-cycling
+  mid-transfer discards the transfer (the next session starts from byte
+  zero); in-session socket drops resume from the reported offset. The
+  one deliberate exception (ticket 08): a single **boot-attempt counter
+  byte inside the otadata partition's unused label region** — raw
+  flash content that must survive every reset kind for the boot-count
+  rollback to work. It is not NVS (no `nvs` partition, no NVS API, no
+  namespace — the no-NVS invariant is about the NVS library and its
+  code paths, which stay absent); it is a byte in a partition the
+  update lifecycle must read and write anyway. Everything else OTA
+  remains RAM-only.
+- The **rollback is app-driven** (ticket 08, amended 2026-11-29): the
+  install's commit tail flips the fresh otadata entry to PENDING_VERIFY
+  (the prebuilt stack writes it VALID — proved live by the step-3
+  drill, which is why this run previously passed its install checks
+  while a broken image re-booted forever). A pending image marks
+  itself VALID only after linking plus a sustained clean stream;
+  failure marks the entry INVALID, and the plain bootloader — which
+  skips INVALID entries when picking the highest-sequence bootable
+  one — falls back to the previous slot.
+- The commit-tail patch has **two power-loss windows, both fail-safe**:
+  (a) power dies between `Update.end(true)` and the otadata patch — the
+  entry stays VALID and that one install silently reverts to pre-fix
+  semantics (it boots fine, just with no rollback safety; the
+  `[ota] install armed as PENDING_VERIFY` line is what distinguishes
+  the armed case); (b) power dies mid-rewrite of the otadata entry —
+  the partial/erased entry fails its CRC and the previous slot boots.
+  The invariant in every case: the board lands on either the new
+  image with pre-fix semantics or the previous image — never a brick.
 - The server **never commands a reboot**. The board reboots itself,
   only after a complete, hash-verified image.
 - Watch two logs throughout: the server console (`just run` output) and
@@ -133,8 +161,14 @@ re-fetches — or logs the fetch failure and serves **no** OTA.
    live dashboard returns on the new boot.
 6. The board comes back up on `v1.2.3-g<sha7>`: its new hello reports
    it, and the server logs `[ota] board is current on v1.2.3-g<sha7>` —
-   **no second offer**. The boot log shows
-   `[ota] booted in PENDING_VERIFY — …` and about a minute later
+   **no second offer**. The commit log shows `[ota] install armed as
+   PENDING_VERIFY — the next boot must self-validate or it rolls back`
+   (ticket 08 — the line that makes this check real; before it, the
+   prebuilt stack's install wrote state VALID at install time, and
+   `[ota] booted in PENDING_VERIFY` never once printed on hardware).
+   The boot log then shows `[ota] booted in PENDING_VERIFY — …`,
+   `[ota] pending-verify boot 1 of 2 — validates after link +
+   sustained stream, or rolls back`, and about a minute later
    `[ota] image self-validated — marked valid (rollback cancelled)`.
    (The reboot runs on the next ~100 ms tick after the `done` status
    line has gone out — plus the 3 s `REBOOTING` notice — so the server
@@ -146,15 +180,23 @@ minutes; the duration itself is the conservative pacing, not a defect.
 
 ## Step 3 — the broken-image rollback drill
 
-Purpose: prove a bad image cannot brick the board (the bootloader's
-pending-verify rollback, spec user story 4).
+Purpose: prove a bad image cannot brick the board (the app-level
+rollback, spec user story 4 — amended for ticket 08 after the live
+2026-11-29 run showed the prebuilt stack's own rollback inert: installs
+land state VALID, so the old drill's "power-cycle and the bootloader
+rolls back" never actually worked; the board re-booted the poison
+image on every reset).
 
-1. Build a deliberately non-booting image: temporarily make `setup()`
-   in `firmware/src/main.cpp` end in `while (true) { delay(1000); }`
-   right after `Serial.begin(...)` — before Wi-Fi, before LVGL — so it
-   never links, never renders, and never marks itself valid. Commit
-   the scratch patch (the seeding recipe refuses a dirty tree and
-   builds from the committed tree), then seed with a distinct tag:
+1. Build a deliberately broken image: temporarily make `setup()` in
+   `firmware/src/main.cpp` end in `while (true) { delay(1000); }`
+   **immediately after the `push_client_init();` line inside the
+   `#ifndef DBG1_NO_WIFI` block** — i.e. AFTER `ota_board_init()` has
+   run (so the boot-attempt counter gets a chance to count this boot —
+   an image that hangs earlier than that call cannot be counted by
+   it; see the scope note below) and before Wi-Fi, so it never links,
+   never renders, and never marks itself valid. Commit the scratch
+   patch (the seeding recipe refuses a dirty tree and builds from the
+   committed tree), then seed with a distinct tag:
 
    ```sh
    git commit -am "scratch: broken-image drill"
@@ -163,20 +205,48 @@ pending-verify rollback, spec user story 4).
 
    (or seed by hand per the cache format above).
 
+   **Scope note:** recovery is boot-count based, and the counter is
+   incremented inside `ota_board_init()` — an image that crashes or
+   hangs BEFORE that call (early boot, board init, LVGL init) is
+   beyond what the app can count; such an image stays on the board
+   until the next good update is installed over it by hand
+   (`just fw-flash`). The drill deliberately hangs AFTER the OTA init
+   because the ticket's target is the hung-after-boot case. (Ticket
+   07's watchdog does not change this boundary — it only automates
+   the resets an owner would otherwise power-cycle by hand.)
+
 2. Set `tag = "brokenx"`, restart the server, power-cycle the board
    (its running image is still valid, so it just links and reports its
    current build) — the server offers `brokenx` and the board takes it
-   and reboots, exactly as in step 2.
-3. **Expected observations:** the board reboots into the broken image:
-   the screen stays dark, the serial console shows the boot log and
-   nothing after it — no Wi-Fi, no hello, `[ota] booted in
-   PENDING_VERIFY` is the last OTA line. The server sees silence.
-4. Power-cycle the board once more. **Expected observation:** the
-   bootloader rolls back — the serial log shows the *previous* build's
-   `[fw]` identity, the dashboard comes up rendering, and its hello
-   reports the old build. The server logs the early warning:
-   `[ota] IDENTITY MISMATCH: the board reported done for brokenx-g…
-   but its hello now says …`.
+   and reboots, exactly as in step 2. The board's commit log ends with
+   `[ota] install armed as PENDING_VERIFY — the next boot must
+   self-validate or it rolls back`.
+
+3. **First boot of the poison image — expected observations:** the
+   serial console shows the boot log through `[ota] booted in
+   PENDING_VERIFY — …` and `[ota] pending-verify boot 1 of 2 —
+   validates after link + sustained stream, or rolls back`, then the
+   scratch hang loop starts and NOTHING follows — no Wi-Fi, no hello,
+   no self-validation. The screen stays dark. The server sees silence.
+   (These two `[ota]` lines are the drill's proof that the fix armed:
+   before ticket 08, this boot printed neither — the entry arrived
+   VALID and the counter did not exist.)
+
+4. Power-cycle the board once (or wait for ticket 07's watchdog,
+   which reaches the same place). **Second boot of the poison image —
+   expected observations:** the console shows `[ota] booted in
+   PENDING_VERIFY — …` and then immediately
+
+   `[ota] 2 pending-verify boots without validation — marking
+   INVALID, rebooting to the previous slot`
+
+   and the board restarts. **The acceptance proof:** the NEXT boot is
+   the PREVIOUS build — its `[fw]` identity is the old one, the
+   dashboard comes up rendering, and its hello reports the old build.
+   The server logs the early warning: `[ota] IDENTITY MISMATCH: the
+   board reported done for brokenx-g… but its hello now says …`.
+   No USB-C was involved at any point.
+
 5. **Stop the loop before power-cycling again:** while the board is
    up, either delete `server/data/ota/brokenx.*` and restart the
    server, or set `mode = "log-only"`. Otherwise the server — release
@@ -184,6 +254,33 @@ pending-verify rollback, spec user story 4).
    again (this exact identity-mismatch loop is what the loud log is
    for).
 6. Restore `main.cpp` and re-run step 2 to leave the board healthy.
+
+**Variants worth one extra run each (optional):**
+
+- **Linked-but-never-validating (the give-up window):** this is NOT
+  the drill's plain hang — that loop never calls `push_client_tick()`,
+  so the self-check pump never runs, the link never comes up, and
+  recovery is the boot-count path (a power-cycle is still needed).
+  The give-up window can only be driven by an image whose main loop
+  keeps ticking `push_client_tick()` — the socket links and the
+  stream flows — while validation is somehow made impossible. The
+  cheapest scratch patch: make `ota_selfcheck_valid_due()` in
+  `firmware/src/ota_selfcheck.cpp` `return false;` (image links,
+  dashboard runs, nothing ever validates). Expected: ~10 min after
+  boot (`OTA_SELFCHECK_GIVEUP_MS`) the board logs `[ota] image never
+  validated in the window — marking INVALID, rebooting to the
+  previous slot` and reboots to the previous slot BY ITSELF — no
+  power-cycle, no watchdog, no USB.
+- **Owner power-cycle inside a healthy window (the safe-bias
+  trade-off, spec):** during step 2's ~60 s validation window of a GOOD
+  image, power-cycle the board. Expected: the second boot reaches the
+  counter check, prints `[ota] 2 pending-verify boots without
+  validation — marking INVALID, rebooting to the previous slot`, and
+  rolls the possibly-good image back — one reset before validation is
+  already enough. This is deliberate (the ticket's safe bias): it is
+  better to re-run a possibly-good update than to keep booting a
+  possibly-bad one; the server simply re-offers, the update runs again,
+  and the board converges on the newer build anyway.
 
 ## Step 4 — the live-stream check
 
@@ -459,7 +556,9 @@ pacing values from step 7 (or the defaults — in which case keep
 3. **Expected, after the reboot:** the board's hello reports
    `v1.2.3-g<sha7>` and the server logs `[ota] board is current on
    v1.2.3-g<sha7>` (no second offer); the board console shows
-   `[fw] v1.2.3-g<sha7>`, `[ota] booted in PENDING_VERIFY`, and about a
+   `[fw] v1.2.3-g<sha7>`, `[ota] booted in PENDING_VERIFY`,
+   `[ota] pending-verify boot 1 of 2 — validates after link +
+   sustained stream, or rolls back`, and about a
    minute later `[ota] image self-validated — marked valid (rollback
    cancelled)`.
 4. The pass is the whole chain with hands off: after the

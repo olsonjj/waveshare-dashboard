@@ -47,7 +47,7 @@ layout already provides dual 6.25 MB app slots), verifies the image hash, and
 reboots itself into the new build. The new image boots in pending-verify
 state; once it has linked to the server and received a sustained clean push
 stream, it marks itself valid. A new image that cannot do that is rolled back
-to the previous slot by the bootloader on the next reset — a bad or
+to the previous slot by the app itself (ticket 08) — a bad or
 interrupted update can never brick the board. The board gains no TLS, no DNS,
 no GitHub access, and no NVS; its only new network behavior is transmitting a
 hello line on the socket it already holds.
@@ -86,12 +86,30 @@ hello line on the socket it already holds.
   provides `otadata` plus two 6.25 MB OTA app slots — no partition change, no
   erase-flash, and boards running the current push firmware can receive their
   first OTA update immediately.
-- **Rollback: available in the prebuilt bootloader.** The Arduino core's
-  prebuilt bootloader for this board's flash mode ships with app rollback
-  enabled (verified against the installed core, 2026-11-28). A newly flashed
-  OTA image boots in pending-verify state; the app commits it via the
-  mark-valid call; an unvalidated image is rolled back to the previous slot on
-  the next reset.
+- **Rollback: app-driven on the prebuilt stack (ticket 08, replacing the
+  2026-11-28 assumption).** The 2026-11-29 rollback drill proved the
+  prebuilt Arduino stack's OTA installs write the otadata entry's
+  state as **VALID at install time** — its sdkconfig header claims
+  CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, but the shipped prebuilt
+  bootloader/libs never ran the pending-verify → self-check →
+  bootloader-rollback chain (a deliberately un-bootable image re-booted
+  on every reset; both otadata entries read state VALID). The app
+  therefore drives the lifecycle itself: the commit tail flips the
+  fresh otadata entry to PENDING_VERIFY (a pure-module flash patch over
+  the reverse-engineered entry layout — seq, unused label region,
+  state, a CRC over the seq bytes only — pinned by native tests against
+  the live-captured otadata), the running image marks itself VALID only
+  after the self-check, and failure marks the entry INVALID — which is
+  the one thing the plain bootloader does honor: its slot selection
+  skips INVALID/ABORTED entries and picks the highest-sequence
+  bootable one, so the previous slot boots. The arming write's
+  power-loss windows are fail-safe by the same mechanism: power
+  between `Update.end(true)` and the patch leaves the entry VALID
+  (that one install reverts to pre-fix semantics — it boots, just
+  without rollback safety), and power mid-rewrite leaves a
+  partial/erased entry whose CRC fails, so the previous slot boots —
+  either way the board lands on the new image or the previous one,
+  never a brick. No bootloader rebuild; no ESP-IDF migration.
 - **Who fetches what:** CI (GitHub Actions) builds on tag and attaches the
   binary to the GitHub Release. The server fetches/verifies/caches it. The
   board only ever sees its own push socket. The board pulling from GitHub
@@ -125,8 +143,23 @@ hello line on the socket it already holds.
   machine that owns the ghosting budget.
 - **Self-validation policy:** the new image marks itself valid only after the
   push socket is linked **and** a sustained clean stream has been received
-  (on the order of a minute). An image that can't link stays in
-  pending-verify; the next power cycle rolls back automatically.
+  (on the order of a minute). Failure paths, both app-driven (ticket 08):
+  - **Never validating (linked-but-broken, or can't link):** after a bounded
+    give-up window (~10 minutes, `OTA_SELFCHECK_GIVEUP_MS` — generous over
+    the healthy path's boot + Wi-Fi + 60 s window, absorbing reconnect
+    cycles), the board marks the image INVALID and reboots to the previous
+    slot.
+  - **Hung image (never reaches the self-check):** every PENDING_VERIFY boot
+    increments a boot-attempt counter — a byte in the otadata entry's
+    otherwise-unused label region, raw flash (NOT NVS; it survives every
+    reset kind, which is the point) — and the second still-pending boot
+    marks the image INVALID and reboots to the previous slot. A manual
+    power-cycle and the WDT reset (ticket 07) both land here.
+  - **Safe-bias trade-off, recorded honestly:** an owner power-cycle of a
+    healthy-but-not-yet-validated image inside the window also trips the
+    counter — the board rolls back a possibly-good image rather than keep
+    booting a possibly-bad one. Deliberately safe: the server re-offers and
+    the update simply runs again.
 - **Reject handling:** a board's `rejected` status (e.g. hash mismatch, slot
   error) puts the version on a server-side backoff list so the same image
   isn't immediately re-offered.
@@ -174,6 +207,21 @@ module internals, no test touches hardware.
    capacity-oversize offers rejected up front, resume-from-offset
    against the staged buffer, offset reporting after in-session
    reconnect, pending-verify → mark-valid transition.
+4. **Board: pure otadata module (ticket 08)** — the reverse-engineered
+   otadata entry layout, its CRC formula, the active-entry selection,
+   and the boot-attempt counter live in a pure module (`ota_otadata`)
+   tested by the same native Unity harness **against the live-captured
+   otadata fixture** (the 0x2000-byte flash dump from the 2026-11-29
+   drill). Cases: the CRC formula reproduces both live entries' stored
+   CRCs; the CRC covers the seq only, so a state/counter patch keeps
+   the entry bootloader-valid; both live entries parse (seq=3/VALID,
+   seq=2/VALID); an INVALID-marked entry loses the active scan to the
+   previous one (the whole fallback in one decision); broken-CRC and
+   erased entries are rejected; the seq wraparound selects the newer
+   entry; counter set/decode round-trips. The give-up window is a
+   pure decision in `ota_selfcheck`. The board glue around these
+   (esp_partition read/erase/write, the IDF mark-valid/invalid calls)
+   stays thin and is covered by docs/OTA_VALIDATION.md's runbook.
    The integration suite additionally pins the server's install-phase
    push pause: screen pushes stop between `complete` and `done`/
    `rejected` and resume after (bounded at the 5-minute timeout, which
@@ -204,7 +252,12 @@ history tab's device-verified flow:
 - Delta or compressed update images (full binary, base64).
 - Multiple boards, staged rollouts, or update scheduling (e.g. only at
   night) — pacing is the safety mechanism, not the clock.
-- NVS persistence of OTA state on the board (RAM-only, by design).
+- NVS persistence of OTA state on the board (RAM-only, by design). The one
+  raw-flash exception (ticket 08) is the boot-attempt counter byte inside
+  the otadata entry's unused label region — flash content the update
+  lifecycle must read/write anyway, deliberately NOT NVS (no library, no
+  namespace, no `nvs` partition), chosen because it must survive every
+  reset kind for the boot-count rollback to work.
 - A settings-tab UI for OTA — the server config file is the control surface.
 - Semver or ordered version comparison — exact string match only.
 - Building anything other than the board firmware in CI.
@@ -220,9 +273,13 @@ history tab's device-verified flow:
   redirect handling on the radio side. Streaming through the server also
   keeps chunk cadence under the server's control — the same machine that
   owns the ghosting budget — and keeps all decision logic in testable Rust.
-- **Bootloader rollback was verified enabled** in the installed Arduino
-  core's prebuilt bootloader for this board's flash mode (`qio_opi`) on
-  2026-11-28 — no bootloader rebuild is needed for this feature.
+- **Bootloader rollback was assumed enabled on 2026-11-28 and DISPROVED
+  live on 2026-11-29**: the installed core's prebuilt bootloader honors
+  INVALID/ABORTED otadata states in its slot selection (verified by
+  disassembling `bootloader_common_ota_select_valid` in the installed
+  `bootloader_qio_80m.elf`), but the app-side install path writes state
+  VALID at install time, so nothing ever reached the rollback. Ticket 08
+  drives the lifecycle app-side; no bootloader rebuild is needed.
 - **CI secrets caveat**: credentials baked into a release binary live in
   GitHub Actions; keep them out of build logs, and remember the release
   artifact is only as private as the repo.

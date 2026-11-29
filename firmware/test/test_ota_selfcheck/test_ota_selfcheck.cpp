@@ -61,6 +61,45 @@ void test_the_window_constants_match_the_spec_posture(void)
     TEST_ASSERT_EQUAL_UINT(15000UL, OTA_SELFCHECK_FRESH_MS);
 }
 
+/* ---------------- the give-up window (ticket 08) ---------------- */
+
+void test_giveup_not_due_before_the_window_elapses(void)
+{
+    /* first pump tick at t=5000; the full window minus one ms is still
+     * inside (unsigned-difference wrap-safe form, like every interval
+     * here) */
+    TEST_ASSERT_FALSE(ota_selfcheck_giveup_due(
+        5000 + OTA_SELFCHECK_GIVEUP_MS - 1, 5000));
+}
+
+void test_giveup_due_at_the_window(void)
+{
+    TEST_ASSERT_TRUE(ota_selfcheck_giveup_due(
+        5000 + OTA_SELFCHECK_GIVEUP_MS, 5000));
+    /* comfortably past it */
+    TEST_ASSERT_TRUE(ota_selfcheck_giveup_due(
+        5000 + 11UL * 60UL * 1000UL, 5000));
+}
+
+void test_giveup_never_fires_before_the_pump_has_run(void)
+{
+    /* first_pump_ms == 0 is the "pump has not run yet" sentinel — a
+     * millis() of exactly 0 at the first tick (practically impossible)
+     * must not fire the window immediately */
+    TEST_ASSERT_FALSE(ota_selfcheck_giveup_due(
+        OTA_SELFCHECK_GIVEUP_MS + 1000, 0));
+}
+
+void test_giveup_constant_gives_one_full_validation_attempt(void)
+{
+    /* 10 minutes: generous over the healthy path (boot + Wi-Fi + the 60 s
+     * window, plus reconnects that each restart the window), pinned so
+     * a casual edit can't shorten it into the healthy path's range or
+     * stretch it into an unbounded hang (the ticket's safe-bias note) */
+    TEST_ASSERT_EQUAL_UINT(10UL * 60UL * 1000UL,
+                           OTA_SELFCHECK_GIVEUP_MS);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -69,5 +108,9 @@ int main(void)
     RUN_TEST(test_never_linked_or_no_line_yet_is_not_due);
     RUN_TEST(test_stale_stream_is_not_clean);
     RUN_TEST(test_the_window_constants_match_the_spec_posture);
+    RUN_TEST(test_giveup_not_due_before_the_window_elapses);
+    RUN_TEST(test_giveup_due_at_the_window);
+    RUN_TEST(test_giveup_never_fires_before_the_pump_has_run);
+    RUN_TEST(test_giveup_constant_gives_one_full_validation_attempt);
     return UNITY_END();
 }
