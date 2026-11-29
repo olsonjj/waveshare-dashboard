@@ -225,6 +225,41 @@ impl Board {
             }
         }
     }
+
+    /// Assert NOTHING arrives for the given duration — no screen
+    /// lines, no OTA lines (the install-phase push pause proof: at a
+    /// 1 Hz cadence, an unpaused stream would have landed several).
+    fn no_lines_for(&mut self, secs: u64) {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            let mut sink = String::new();
+            match self.reader.read_line(&mut sink) {
+                Ok(0) => panic!("unexpected EOF while pushes should be paused"),
+                Ok(_) => panic!("line arrived while pushes should be paused: {sink}"),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+    }
+
+    /// The board's final status line (what the real board sends after
+    /// its install pass: done on success, rejected on failure).
+    fn status(&mut self, result: &str) {
+        self.send(&format!("{{\"v\":1,\"ota_status\":{{\"result\":\"{result}\"}}}}\n"));
+    }
 }
 
 const TEST_REL_FW: &str = "v1.2.3-gabcdef1";
@@ -297,7 +332,20 @@ fn fake_board_receives_exact_ota_sequence_with_screen_lines_interleaved() {
         board.screen_lines_mid_transfer
     );
 
-    // after `complete` the OTA conversation is over: screen lines only
+    // ticket 05: after `complete` the board is in its install pass
+    // (the real board blocks ~40-60 s and stops reading) — the server
+    // PAUSES its 1 s screen pushes until done/rejected, so nothing at
+    // all may arrive while the "install" runs
+    board.no_lines_for(3);
+
+    // the board finishes its install and reports done: the pushes
+    // resume — the stream is muted for the install, not for good
+    board.status("done");
+    let line = read_one_line(&mut board.reader);
+    match classify(&line) {
+        ServerLine::Screen(_) => {}   // pushes resumed on `done`
+        ServerLine::Ota(v) => panic!("OTA line after done: {v}"),
+    }
     board.only_screen_lines_for(1);
 }
 
@@ -352,4 +400,89 @@ fn socket_drop_resumes_from_reported_offset() {
     let c = b2.next_ota();
     assert_eq!(c["ota"]["op"], "chunk", "resume skips the offer");
     assert_eq!(c["ota"]["offset"], 8, "resumes from the reported offset, not byte zero");
+}
+
+/// Ticket 05, the install-phase push pause: a `rejected` final status
+/// (the board's commit FAILED — it stays on its old firmware) also
+/// resumes the screen pushes. The pause is for the install pass, not a
+/// state the board ever gets stuck in.
+#[test]
+fn screen_pushes_resume_after_a_rejected_install() {
+    let image: Vec<u8> = (0u8..32).collect();
+    let port = spawn_server_ota(image, TEST_REL_FW);
+
+    let mut board = Board::connect(port);
+    board.hello("v0.0.1-goldold");
+    let _offer = board.next_ota();
+    // drain the window and ack everything through the last chunk
+    let _c0 = board.next_ota();
+    let _c1 = board.next_ota();
+    board.ack(16);
+    let _c2 = board.next_ota();
+    board.ack(24);
+    let _c3 = board.next_ota();
+    board.ack(32);
+    let complete = board.next_ota();
+    assert_eq!(complete["ota"]["op"], "complete");
+
+    // install "fails": pushes stay paused until the rejected arrives…
+    board.no_lines_for(2);
+    board.status("rejected");
+    // …then resume immediately
+    let line = read_one_line(&mut board.reader);
+    match classify(&line) {
+        ServerLine::Screen(_) => {}
+        ServerLine::Ota(v) => panic!("OTA line after rejected: {v}"),
+    }
+}
+
+/// A board that dies mid-install (power blip during the dark minute)
+/// gets its push stream back: the server pauses on `complete`, but the
+/// dead connection's reader thread disarms the pause on EOF — and a
+/// fresh connection is never born muted.
+#[test]
+fn push_pause_does_not_outlive_a_dropped_connection() {
+    let image: Vec<u8> = (0u8..32).collect();
+    let port = spawn_server_ota(image, TEST_REL_FW);
+
+    // drive a full transfer to `complete`
+    let mut b1 = Board::connect(port);
+    b1.hello("v0.0.1-goldold");
+    let _offer = b1.next_ota();
+    let _c0 = b1.next_ota();
+    let _c1 = b1.next_ota();
+    b1.ack(16);
+    let _c2 = b1.next_ota();
+    b1.ack(24);
+    let _c3 = b1.next_ota();
+    b1.ack(32);
+    let complete = b1.next_ota();
+    assert_eq!(complete["ota"]["op"], "complete");
+
+    // the board goes dark mid-install: EOF while the pause is armed
+    drop(b1);
+
+    // a replacement connection must NOT inherit the mute: the accept
+    // clear + reader-exit disarm both end the pause, so the fresh
+    // board's stream flows again within seconds (with the pause still
+    // armed it would stay silent for the full 300 s timeout — the
+    // hello's offer may arrive first, but a SCREEN line within a few
+    // seconds is the proof the pushes are back)
+    let mut b2 = Board::connect(port);
+    b2.hello("v0.0.1-goldold");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_screen = false;
+    while Instant::now() < deadline {
+        match classify(&read_one_line(&mut b2.reader)) {
+            ServerLine::Screen(_) => {
+                saw_screen = true;
+                break;
+            }
+            ServerLine::Ota(_) => {}   // the resumed offer is fine to see
+        }
+    }
+    assert!(
+        saw_screen,
+        "fresh connection inherited a muted stream (push pause outlived the dead connection)"
+    );
 }

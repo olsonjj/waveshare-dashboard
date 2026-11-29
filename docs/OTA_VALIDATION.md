@@ -109,19 +109,28 @@ re-fetches — or logs the fetch failure and serves **no** OTA.
 3. **Expected observations, board console:** `[fw] dev-<sha>…`, then
    during the transfer: `[ota] offer accepted`, then QUIET while the
    chunks flow (the receiver logs accepts, verifies and rejects — never
-   per-chunk progress), then `[ota] image verified — requesting
-   reboot`, then `[ota] verified — reboot pending (status first, then
-   restart)`, and ~3 s later `[ota] rebooting into the new image`.
+   per-chunk progress; the transfer phase is radio-receive-only), then
+   on `complete` — after the hash verifies — `[ota] install:
+   committing … B to flash (panel dark; ~1 min)` for the single commit
+   pass, then `[ota] image verified — requesting reboot`, then `[ota]
+   verified — reboot pending (status first, then restart)`, and ~3 s
+   later `[ota] rebooting into the new image`.
 4. **Server console:** `[ota] offering v1.2.3-g<sha7> to board on
    dev-<sha>…` at the offer, then the transfer is quiet until the
    board's `accepted` status (the pacing itself is ack-driven, not
-   logged per chunk), then `[ota] board accepted the update offer`, and
-   after the verify `[ota] board reports the update done — expecting
-   it to reboot into the new build`.
+   logged per chunk), then `[ota] board accepted the update offer`,
+   then after the last ack — `[ota] install phase: pausing 1 s screen
+   pushes until done/rejected (bounded at 300s)` (the board is about
+   to block its data task for the commit; the pushes would otherwise
+   kill the connection mid-install), and after the commit `[ota] board
+   reports the update done — expecting it to reboot into the new
+   build`.
 5. **On screen:** the dashboard yields to the full-screen **update view**
    — "Updating Firmware: v1.2.3-g<sha7>" with a rising percent — for the
-   whole transfer (see step 5), then switches to "Rebooting" for ~3 s
-   and the board restarts. The live dashboard returns on the new boot.
+   whole transfer (see step 5), then "Installing..." for ~2 s, then the
+   panel goes **dark for the commit's ~1 min (expected, not an
+   artifact)**, then "Rebooting" for ~3 s and the board restarts. The
+   live dashboard returns on the new boot.
 6. The board comes back up on `v1.2.3-g<sha7>`: its new hello reports
    it, and the server logs `[ota] board is current on v1.2.3-g<sha7>` —
    **no second offer**. The boot log shows
@@ -179,30 +188,43 @@ pending-verify rollback, spec user story 4).
 ## Step 4 — the live-stream check
 
 Purpose: prove the 1 s contract holds during a transfer (no ghosting —
-the radio-budget constraint this repo was rearchitected around).
+the radio-budget constraint this repo was rearchitected around). Since
+ticket 05 the update has TWO phases with different expectations:
+
+- **Transfer phase (radio-receive-only):** the view must render CLEANLY —
+  no flash is touched during the transfer anymore (the image stages in
+  PSRAM), so any artifact here is radio/pacing and the levers below
+  apply.
+- **Install phase (deliberately dark):** on `complete` the view shows
+  "Installing...", then the panel goes DARK for the commit's ~1 min
+  (backlight off — the flash-erase bus contention is never rendered,
+  by design), then the board reboots and the new image restores the
+  screen. The dark minute is expected behavior, not an artifact window.
 
 1. Re-seed a release one identity newer than the board's running build
    (any new tag + rebuild works), restart the server, and power-cycle
    the board.
 2. **Watch the update view for the whole multi-minute transfer.** A pass is:
-   - the view renders cleanly: title ("Updating Firmware: <release>"),
-     percent rising, no torn rows / ghost bands / flicker on the view
-     itself,
+   - the transfer phase renders cleanly: title ("Updating Firmware:
+     <release>"), percent rising, no torn rows / ghost bands / flicker
+     on the view itself,
    - a link drop mid-transfer shows "Reconnecting..." and the percent
      resumes when the socket relinks (the transfer survives in RAM),
    - the live dashboard never appears mid-transfer (it returns on the
-     new boot — the view owns the screen while chunks flow).
+     new boot — the view owns the screen while chunks flow),
+   - the install phase reads as intended: "Installing..." → ~1 dark
+     minute → reboot.
 3. Optionally run the panel-glitch watcher tooling from
    `docs/GHOSTING_INVESTIGATION.md` alongside the transfer, as in the
    original experiments.
-4. **If anything ghosts on the view:** lower the pacing (`ack_window = 2`,
-   then 1, and/or `chunk_size = 1024` in `server/config.toml`), restart
-   the server, and repeat. Pacing is server-side precisely so this needs
-   no reflash — the full tuning procedure is step 7's pacing
-   experiment, which is also the gate for enabling auto mode. (The
-   update view already removed the render pressure — the 1 s dashboard
-   redraws no longer compete with the transfer — so this check is now
-   about the view itself and the raw radio/flash-write bursts.)
+4. **If anything ghosts during the TRANSFER phase:** lower the pacing
+   (`ack_window = 2`, then 1, and/or `chunk_size = 1024` in
+   `server/config.toml`), restart the server, and repeat. Pacing is
+   server-side precisely so this needs no reflash — the full tuning
+   procedure is step 7's pacing experiment, which is also the gate for
+   enabling auto mode. (The per-chunk flash-write bursts that once made
+   this check flaky are gone by construction — ticket 05 moved them
+   into the dark install phase.)
 
 ## Step 5 — how to read the update view
 
@@ -216,13 +238,26 @@ transfer):
   incoming release identity, so the operator can read what is arriving.
   Applied by the same 1 Hz coalesce timer as every other change — the
   percent label is the only thing refreshing, at most once per second.
+- **"Installing..."**: the same view, retasked for the single commit
+  pass at the end (ticket 05). Rendered FIRST — for ~2 s, long enough
+  for the 1 Hz coalesce timer to apply + flush one frame — and then
+  the panel goes dark (backlight off) for the pass's ~1 min, so the
+  flash-erase bus contention is never visible. A commit failure skips
+  the reboot entirely: the backlight comes back and the dashboard
+  returns on the still-running firmware.
 - **"Rebooting"**: the same view, retasked for ~3 s just before the
-  verified-image restart, so the reboot is never a surprise.
+  verified-image restart (the panel is lit again — the dark minute
+  ended with the commit), so the reboot is never a surprise.
 - **"Reconnecting..."**: shown while the link is down mid-transfer. The
   transfer itself survives in RAM and resumes from the reported offset
   when the socket relinks.
 - A **reject** ends the view and restores the live dashboard
   immediately (the board keeps running its current firmware).
+- During the install's dark minute the server **pauses its 1 s screen
+  pushes** (ticket 05: the board's blocked data task cannot read them;
+  they resume on the board's `done`/`rejected` or a bounded 5-minute
+  timeout — nothing is lost, and the lines are useless behind the view
+  anyway).
 - The 1 s screen-state lines keep being parsed behind the view (they
   feed the staleness watchdog) but are never applied to it; the live
   dashboard returns on the new image's boot.
@@ -290,10 +325,15 @@ so a green run guarantees the fetcher can read it.)
 ## Step 7 — the pacing experiment (owner-run, on hardware: the auto-mode gate)
 
 The spec's explicit device-verification gate: **auto mode is enabled by
-config only after a full transfer with zero ghosting artifacts at the
-chosen pacing**, observed with the panel-glitch watcher tooling, with
-the 1 s push stream live and clean throughout. Until that evidence
-exists, the config stays `mode = "log-only"`.
+config only after a full TRANSFER phase with zero ghosting artifacts at
+the chosen pacing**, observed with the panel-glitch watcher tooling,
+with the 1 s push stream live and clean throughout. Until that evidence
+exists, the config stays `mode = "log-only"`. (Ticket 05's staging moved
+the per-chunk flash-erase stalls — the owner's validation showed
+identical tear bands at window 4, 2, AND 1 — out of the transfer
+entirely; the transfer is now radio-receive-only, and the install's
+erases happen behind the deliberate dark minute, which is excluded
+from the artifact window by design.)
 
 **Prerequisites:** a board on an older build (any `dev-…` identity), a
 verified release cached (step 1's seed or step 6's real fetch), and the
@@ -355,11 +395,15 @@ server's pacing at the current defaults: `chunk_size = 2048`,
 
    | observation | move | radio-budget rationale |
    |---|---|---|
-   | zero artifacts at 2048/4 | accept as the production pacing, or optionally try `ack_window = 8` for a shorter transfer | the window is the chunks in flight before the server waits for acks — the in-flight burst is the radio duty cycle; only accept 8 if a full run stays artifact-free |
-   | any artifact | `ack_window = 2` | halves the contiguous in-flight burst |
+   | zero artifacts at 2048/4 (transfer phase; install dark minute excluded) | accept as the production pacing, or optionally try `ack_window = 8` for a shorter transfer | the window is the chunks in flight before the server waits for acks — the in-flight burst is the radio duty cycle; only accept 8 if a full run stays artifact-free |
+   | any artifact during the TRANSFER phase | `ack_window = 2` | halves the contiguous in-flight radio burst |
    | still any | `ack_window = 1` | stop-and-wait: the radio goes idle between single chunks — maximally conservative |
    | still any at 1 | also `chunk_size = 1024` | halves the bytes per burst (any value ≤ `OTA_CHUNK_BINARY_MAX`, 2048, works) |
-   | still any | stop — do not enable auto mode; correlate cam trigger times with the serial log's OTA phase | OTA cannot ship at a safe pacing with this build — that is a finding, not a tuning failure |
+   | still any at 1/1024 | stop — do not enable auto mode; correlate cam trigger times with the serial log's OTA phase | radio-only artifacts at maximally conservative pacing — a finding (the erase stalls are already excluded by staging), not a tuning failure |
+
+   Artifacts during the dark install minute itself (e.g. a camera
+   trigger while the backlight is off) are not evidence of anything —
+   the panel is deliberately unlit; annotate and exclude that window.
 
 6. **Sign-off:** the accepted pacing is what the `[ota]` config records
    (`chunk_size`/`ack_window`), and auto mode is switched on only on

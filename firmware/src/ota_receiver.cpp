@@ -6,9 +6,12 @@
  * here (self-contained so the decode rules are pinned by host tests),
  * the received offset tracked for in-session resume, the image hash
  * verified before anything is committed, and a reboot requested only
- * through the injected seam after a complete verified image. All
- * board specifics (flash writes, SHA-256, restart) arrive via the
- * seams in ota_receiver.h — no Arduino/ESP-IDF includes in here.
+ * through the injected seam after a complete verified image. The
+ * image is STAGED in the injected sink during the transfer (ticket 05:
+ * per-chunk flash erases starve the panel scanout on the shared
+ * Octal-SPI bus) and committed in ONE pass on complete. All board
+ * specifics (PSRAM staging, flash commit, SHA-256, restart) arrive via
+ * the seams in ota_receiver.h — no Arduino/ESP-IDF includes in here.
  */
 #include "ota_receiver.h"
 
@@ -17,18 +20,19 @@
 
 /* ---------- module state (RAM only, by design: no NVS on the board) ---------- */
 
-static OtaFlashWriter* g_writer = nullptr;
+static OtaStagingSink* g_sink = nullptr;
 static OtaSha256*      g_sha = nullptr;
 static OtaReboot*     g_reboot = nullptr;
 static OtaLog         g_log = nullptr;
 
 /* The in-progress transfer. Lives only until accept/reject — a rejected
- * or completed image leaves no residue for a stray chunk to corrupt. */
+ * or completed image leaves no residue for a stray chunk to corrupt.
+ * The staged bytes live in the sink (PSRAM on the board), not here. */
 static bool     g_active = false;
 static char     g_fw[64];           /* identity of the offered image      */
 static uint32_t g_size = 0;         /* offered image size                 */
 static uint8_t  g_sha_expect[32];   /* offered digest                     */
-static uint32_t g_received = 0;     /* bytes written so far = next offset */
+static uint32_t g_received = 0;     /* bytes staged so far = next offset  */
 
 /* Decode scratch. Static, not stack: on the board this runs from the
  * loop() task where a 2 KB stack buffer would eat a third of the stack;
@@ -110,10 +114,16 @@ const char* ota_outcome_detail(OtaOutcome outcome)
     case OTA_OK:                    return "";
     case OTA_REJECT_HASH_MISMATCH:  return "hash mismatch";
     case OTA_REJECT_TRUNCATED:      return "truncated image";
-    case OTA_REJECT_WRITE_ERROR:    return "flash write failed";
+    /* covers both raise sites honestly: a staging begin/store failure
+     * never touched flash, a commit failure is the flash pass itself —
+     * the owner reads this in the server log, so it must not point at
+     * flash when the staging buffer failed (the enum and wire shape
+     * are unchanged; one wording per outcome) */
+    case OTA_REJECT_WRITE_ERROR:    return "staging or flash write failed";
     case OTA_REJECT_BAD_OFFSET:    return "unexpected chunk offset";
     case OTA_REJECT_MALFORMED_CHUNK:return "malformed chunk";
     case OTA_REJECT_MALFORMED_OFFER:return "malformed offer";
+    case OTA_REJECT_TOO_LARGE:     return "image too large";
     case OTA_REJECT_NO_TRANSFER:   return "no transfer in progress";
     case OTA_REJECT_NOT_READY:     return "receiver not initialized";
     case OTA_REJECT_IN_PROGRESS:   return "transfer already in progress";
@@ -143,21 +153,29 @@ static bool parse_sha_hex(const char* hex, uint8_t out[32])
     return true;
 }
 
-/* Terminal reject: discard the partial flash write, drop the in-RAM
- * transfer, and leave the running firmware untouched. */
+/* Terminal reject: free the staging buffer, drop the in-RAM transfer,
+ * and leave the running firmware untouched. */
 static void reject_and_abort(void)
 {
-    g_writer->abort();
+    g_sink->abort();
     g_active = false;
     g_received = 0;
 }
 
 /* ---------- public API ---------- */
 
-void ota_receiver_init(OtaFlashWriter* writer, OtaSha256* sha,
+void ota_receiver_init(OtaStagingSink* sink, OtaSha256* sha,
                        OtaReboot* reboot, OtaLog log)
 {
-    g_writer = writer;
+    /* A re-init must not strand a half-written state — including the
+     * sink's staging buffer (a multi-MB PSRAM allocation on the board):
+     * a transfer left active by the previous binding is freed before
+     * rebinding. Board-unreachable today (init runs once at boot,
+     * before any socket exists), but the fix is one line and the
+     * stranding it prevents would hold the receiver's single largest
+     * allocation until the next begin/abort. */
+    if (g_active && g_sink != nullptr) g_sink->abort();
+    g_sink = sink;
     g_sha = sha;
     g_reboot = reboot;
     g_log = log;
@@ -187,7 +205,7 @@ bool ota_receiver_progress(uint32_t* received, uint32_t* size)
 OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
                               const char* sha256_hex)
 {
-    if (g_writer == nullptr || g_sha == nullptr || g_reboot == nullptr) {
+    if (g_sink == nullptr || g_sha == nullptr || g_reboot == nullptr) {
         /* seams not bound (offer before init): a wiring-order error, not
          * a wire condition — say so rather than misreporting "no
          * transfer" on the ota_status line */
@@ -204,8 +222,18 @@ OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
         return OTA_REJECT_MALFORMED_OFFER;
     }
 
-    if (!g_writer->begin(size)) {
-        ota_log("[ota] flash begin failed — rejected");
+    /* Capacity guard UP FRONT (ticket 05): an offer the sink can never
+     * hold must reject before a transfer starts — discovering it after
+     * a full multi-minute transfer wastes the whole radio window. The
+     * board sink's capacity already folds in the OTA slot size (and its
+     * own PSRAM headroom margin), so one compare covers both bounds. */
+    if (size > g_sink->capacity()) {
+        ota_log("[ota] image too large for the staging sink — rejected");
+        return OTA_REJECT_TOO_LARGE;
+    }
+
+    if (!g_sink->begin(size)) {
+        ota_log("[ota] staging begin failed — rejected");
         return OTA_REJECT_WRITE_ERROR;
     }
 
@@ -246,10 +274,14 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
         return OTA_REJECT_BAD_OFFSET;
     }
 
-    /* A write failure is terminal: the slot no longer matches the
-     * digest stream, so abort and drop the in-RAM state entirely. */
-    if (!g_writer->write(g_chunk, decoded)) {
-        ota_log("[ota] flash write failed — transfer aborted");
+    /* A staging failure is terminal: the staged stream no longer
+     * matches the digest stream, so abort and drop the in-RAM state
+     * entirely. (Cannot happen from overflow — capacity was validated
+     * at begin and the per-chunk size check above — but an allocation
+     * gone bad underneath us must still end the transfer, not corrupt
+     * it.) */
+    if (!g_sink->store(g_chunk, decoded)) {
+        ota_log("[ota] staging store failed — transfer aborted");
         reject_and_abort();
         return OTA_REJECT_WRITE_ERROR;
     }
@@ -285,8 +317,14 @@ OtaOutcome ota_receiver_complete(void)
         return OTA_REJECT_HASH_MISMATCH;
     }
 
-    if (!g_writer->finish()) {
-        ota_log("[ota] flash finalize failed — rejected");
+    /* Verified: the ONE deliberate flash pass of the whole transfer
+     * (ticket 05). This blocks the board's data task for the install
+     * (~950 sector erases, 40-60 s on this hardware) — by design, and
+     * made invisible by the board sink's dark-panel install phase. A
+     * failure here rejects with NO reboot: nothing was committed, so
+     * the running firmware stays the bootable one. */
+    if (!g_sink->commit()) {
+        ota_log("[ota] flash commit failed — rejected");
         reject_and_abort();
         return OTA_REJECT_WRITE_ERROR;
     }

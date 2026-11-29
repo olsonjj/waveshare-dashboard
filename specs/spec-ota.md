@@ -141,8 +141,9 @@ hello line on the socket it already holds.
   existing SQLite data directory.
 - **CI secrets:** the firmware's `secrets.h` (Wi-Fi + server address) is
   generated in CI from repository secrets at build time; it is never committed.
-- **Board UI (amended 2026-11-28 after device validation):** during a transfer the dashboard yields to a full-screen "Updating Firmware: <fw>" view — the title carries the incoming release identity, plus progress percent and a "Rebooting" state for the ~3 s before the verified restart. The 1 s screen-state lines keep arriving and parsing (they feed the staleness watchdog) but are not applied to the UI during a transfer; the live dashboard resumes on the new image's boot. A reject ends the view and restores the dashboard. Rationale: the owner's live-run showed render artifacts when per-second LVGL redraws competed with radio + flash-write bursts; a static update view removes the render pressure and reads as intentional. The header UPDATE pill and its NETWORK LOST dominance logic are retired with this change. Pacing (`ack_window`) remains the second lever: the update view must itself render cleanly — the step-7 zero-artifacts gate still applies.
+- **Board UI (amended 2026-11-28 after device validation):** during a transfer the dashboard yields to a full-screen "Updating Firmware: <fw>" view — the title carries the incoming release identity, plus progress percent and a "Rebooting" state for the ~3 s before the verified restart. The 1 s screen-state lines keep arriving and parsing (they feed the staleness watchdog) but are not applied to the UI during a transfer; the live dashboard resumes on the new image's boot. A reject ends the view and restores the dashboard. Rationale: the owner's live-run showed render artifacts when per-second LVGL redraws competed with radio + flash-write bursts; a static update view removes the render pressure and reads as intentional. The header UPDATE pill and its NETWORK LOST dominance logic are retired with this change. Pacing (`ack_window`) remains the second lever: the update view must itself render cleanly — the step-7 zero-artifacts gate still applies. *(Superseded in part by the 2026-11-29 "PSRAM-staged install" decision below: device validation showed the flash-write bursts could not be paced away — only moved.)*
 - **Firmware identity on screen (added 2026-11-28):** a tiny firmware-identity label (the embedded `<tag>-g<sha>` / `dev-<sha>` string) sits in the bottom-right corner of the dashboard, so an owner can read at a glance which build a board is running without the serial console.
+- **PSRAM-staged install (added 2026-11-29 after owner device validation):** OTA transfers stop touching flash until the very end. The receiver's injected sink is a staging buffer (PSRAM on the board, ~5.8 MB free with the dashboard live per the §8 telemetry; a 1 MB headroom margin keeps LVGL rendering through the transfer) — chunks accumulate there, hashing as they go, and only after `complete` + SHA-256 verification does ONE commit pass write the whole buffer to the inactive slot (`Update.begin` + write-all + `end(true)`; the core's own magic/hash validation stays as defense in depth). A commit failure rejects with NO reboot — nothing was committed, so the running firmware stays the bootable one. Capacity is guarded at begin, never after a transfer: an offer larger than the sink can hold (the smaller of PSRAM-free-minus-margin and the OTA slot) is rejected up front with its own outcome. Why: the owner's validation produced IDENTICAL continuous tear bands at `ack_window` 4, 2, and 1 — every chunk's `Update.write()` triggers a ~45 ms sector erase on the shared Octal-SPI bus, starving the 60 Hz panel scanout; ~950 chunks ≈ 40+ s of erases smeared across the transfer. Pacing cannot change the erase count; only moving the writes can. The transfer phase is now radio-receive-only (low duty, already paced); the install phase is short, expected, and invisible: the view switches to a new "Installing..." state (rendered first — the 1 Hz coalesce needs a beat), then the panel goes dark (backlight off via the board lib's CH422G-backed driver; a full-screen black overlay is the fallback) for the commit's ~40-60 s, then the reboot restores the screen. Because that pass blocks the board's single data task, the server pauses that connection's 1 s screen pushes between its `complete` and the board's `done`/`rejected` (bounded at a 5-minute timeout — a safe multiple of the worst-case install; the screen lines are useless behind the update view anyway). Purely server push-loop behavior — the protocol and wire shapes are unchanged. OTA state stays RAM-only as before: the PSRAM buffer included, a reboot mid-install discards everything and the next session restarts from byte zero.
 - **Exact-match versioning:** the board reports its embedded build identity;
   the server compares strings. No ordering logic, no semver.
 
@@ -163,13 +164,20 @@ module internals, no test touches hardware.
    version compare, offer/decline (including hello-less legacy boards),
    chunk scheduling under an ack window, resume-from-offset, reject backoff,
    complete/abort transitions, and gating (auto vs log-only).
-3. **Board: pure OTA receiver state machine** — the flash writer, hash
+3. **Board: pure OTA receiver state machine** — the staging sink, hash
    verify, mark-valid, and reboot live behind an injected interface; the
    state machine compiles for the host. Prior art is the retired native
    Unity harness that once tested the bucket logic (`pio test -e native`).
-   Cases: in-order chunk writes, hash mismatch → reject + no reboot,
-   offset reporting after in-session reconnect, complete → verify → reboot
-   request only on success, pending-verify → mark-valid transition.
+   Cases: in-order chunk staging (zero flash I/O before a verified
+   complete), commit exactly once on success, hash mismatch → no
+   commit + reject + no reboot, commit failure → reject + no reboot,
+   capacity-oversize offers rejected up front, resume-from-offset
+   against the staged buffer, offset reporting after in-session
+   reconnect, pending-verify → mark-valid transition.
+   The integration suite additionally pins the server's install-phase
+   push pause: screen pushes stop between `complete` and `done`/
+   `rejected` and resume after (bounded at the 5-minute timeout, which
+   is code-reviewed rather than tested — 300 s is not worth a CI minute).
 
 **Integration tests**: the existing socket integration test is extended with
 a fake board: connect + hello, offer/chunk/ack exchange, assert the exact

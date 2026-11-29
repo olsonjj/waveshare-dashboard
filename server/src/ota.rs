@@ -454,6 +454,19 @@ impl OtaEngine {
         out
     }
 
+    /// True between sending `complete` and the board's final status
+    /// (done/rejected): the connection loop pauses that connection's 1 s
+    /// screen pushes for exactly this window (ticket 05, push.rs). The
+    /// board's commit pass blocks its single data task for the whole
+    /// install (~40-60 s of flash erases), so it stops reading — pushes
+    /// into the filling TCP window would hit the server's 2 s write
+    /// timeout and kill the connection mid-install on EVERY update. The
+    /// pause is bounded by the push loop's own timeout, not by anything
+    /// here; `on_connect` and both final-status outcomes end it.
+    pub fn awaiting_final_status(&self) -> bool {
+        self.transfer.as_ref().is_some_and(|t| t.complete_sent)
+    }
+
     /// ota_ack: the board received `offset` bytes so far. Acks are
     /// strictly sequential (one per chunk, in order), so each new ack
     /// frees exactly one window slot.
@@ -988,6 +1001,40 @@ mod tests {
     }
 
     // ---- connection lifecycle ----
+
+    #[test]
+    fn awaiting_final_status_brackets_the_install_phase() {
+        // the push-pause window (ticket 05): armed exactly between the
+        // server sending `complete` and the board's done/rejected
+        let mut eng = engine_auto(b"0123456789");
+        assert!(!eng.awaiting_final_status(), "idle");
+        eng.on_hello(&hello("old", None), 1000); // offer + window fill
+        assert!(!eng.awaiting_final_status(), "transfer running");
+        eng.on_ack(4);
+        eng.on_ack(8);
+        assert!(!eng.awaiting_final_status(), "all bytes sent, not all acked");
+        eng.on_ack(10); // -> `complete` goes out
+        assert!(eng.awaiting_final_status(), "install phase: final status pending");
+        eng.on_status(StatusResult::Done, None, 2000);
+        assert!(!eng.awaiting_final_status(), "done ends the pause window");
+    }
+
+    #[test]
+    fn rejected_final_status_also_ends_the_pause_window() {
+        // the board's commit failed: it replies rejected instead of
+        // done — the pushes must resume for both outcomes
+        let mut eng = engine_auto(b"0123456789");
+        eng.on_hello(&hello("old", None), 1000);
+        eng.on_ack(4);
+        eng.on_ack(8);
+        eng.on_ack(10);
+        assert!(eng.awaiting_final_status());
+        eng.on_status(StatusResult::Rejected, Some("flash write failed"), 2000);
+        assert!(!eng.awaiting_final_status());
+        // and a reconnect resets the engine entirely
+        eng.on_connect();
+        assert!(!eng.awaiting_final_status());
+    }
 
     #[test]
     fn on_connect_resets_transfer_state() {

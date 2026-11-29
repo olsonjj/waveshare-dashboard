@@ -23,16 +23,17 @@
  * (minimal copies of the receiver test's fakes: each test dir is its
  * own binary, so they cannot be shared.) */
 
-class FakeWriter : public OtaFlashWriter {
+class FakeSink : public OtaStagingSink {
 public:
-    std::vector<uint8_t> bytes;
-    bool write(const uint8_t* data, size_t len) override
+    std::vector<uint8_t> staged;
+    size_t capacity() const override { return 1024 * 1024; }
+    bool begin(size_t) override { staged.clear(); return true; }
+    bool store(const uint8_t* data, size_t len) override
     {
-        bytes.insert(bytes.end(), data, data + len);
+        staged.insert(staged.end(), data, data + len);
         return true;
     }
-    bool begin(size_t) override { return true; }
-    bool finish() override { return true; }
+    bool commit() override { return true; }
     void abort() override {}
 };
 
@@ -142,13 +143,13 @@ static OtaWireMsg complete_msg(void)
 
 /* ---------------- Unity plumbing ---------------- */
 
-static FakeWriter g_writer;
+static FakeSink g_writer;
 static FakeSha256 g_sha;
 static FakeReboot g_reboot;
 
 void setUp(void)
 {
-    g_writer.bytes.clear();
+    g_writer.staged.clear();
     g_reboot.requests = 0;
     ota_receiver_init(&g_writer, &g_sha, &g_reboot, nullptr);
 }

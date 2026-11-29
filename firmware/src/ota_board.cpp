@@ -2,65 +2,186 @@
  * ota_board.cpp — board-only OTA glue (see ota_board.h). Everything here
  * is a thin adapter over an injected seam; the decisions live in the
  * pure modules (ota_receiver, ota_selfcheck, ota_wire) and are pinned by
- * the native Unity harness. The on-hardware behaviors — flash write,
- * mark-valid, reboot — are exercised by docs/OTA_VALIDATION.md.
+ * the native Unity harness. The on-hardware behaviors — PSRAM staging,
+ * the flash commit, mark-valid, reboot — are exercised by
+ * docs/OTA_VALIDATION.md.
  *
  * Radio-quiet: nothing in this file runs per-second. The selfcheck tick
- * early-outs on a RAM flag, and the flash/sha/reboot adapters only run
- * while an OTA transfer is actually flowing.
+ * early-outs on a RAM flag, and the staging/sha/reboot adapters only
+ * run while an OTA transfer is actually flowing (the commit is the one
+ * deliberate, bounded exception — see PsramStagingSink::commit).
  */
 #include "ota_board.h"
 
 #include <Arduino.h>
 #include <Update.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
 
 #include "dashboard_ui.h"
+#include "esp_display_panel.hpp"
 #include "esp_lv_adapter_arduino.h"
 #include "ota_receiver.h"
 #include "ota_selfcheck.h"
 
-/* ---------- flash writer: the Arduino `Update` API ---------- */
+/* ---------- staging sink: PSRAM during the transfer, ONE flash pass
+ * at the end (ticket 05) ---------- */
 
-/* Flash writer adapter: sequential writes into the inactive OTA slot
- * (the dual 6.25 MB app slots the 16 MB partition table already
- * provides — spec-ota "Partition table: unchanged"). Update.end(true)
- * runs the core's own image validation (magic byte + hash) before
- * committing, so a corrupt write can never be bootable. */
-class UpdateWriter : public OtaFlashWriter {
+/* PSRAM headroom that must survive a `begin`: with the dashboard live,
+ * §8 telemetry (GHOSTING_INVESTIGATION) measured ~5.8 MB of 8 MB free
+ * (framebuffers ~2.25 MB, LVGL pool + WiFi already resident, zero
+ * fragmentation across 9 h). Requiring 1 MB to stay free keeps the
+ * update view rendering cleanly through the whole transfer with an
+ * order of magnitude margin over everything transient LVGL/ArduinoJson
+ * ever allocates there (KBs), while still leaving ~4.8 MB — far more
+ * than the ~2 MB images and the 6.25 MB slot ever demand. A reboot
+ * mid-transfer discards the buffer like every other OTA state (RAM-only
+ * by design); the margin only has to hold within a session. */
+static const size_t PSRAM_HEADROOM_BYTES = 1UL * 1024UL * 1024UL;
+
+/* The board's install-phase UX helpers (used by the sink's commit):
+ * backlight off before the flash pass, back on after. */
+static esp_panel::drivers::Backlight* s_backlight = nullptr;
+
+void ota_board_set_backlight(esp_panel::drivers::Backlight* backlight)
+{
+    s_backlight = backlight;
+}
+
+/* Blank / restore the panel for the commit's duration. Primary path:
+ * the board lib's backlight driver (a switch through the CH422G IO
+ * expander — an I2C write, milliseconds, and the reboot's panel init
+ * re-enables it anyway). Fallback: a full-screen opaque black overlay
+ * (a board built without backlight support), which needs one LVGL
+ * render pass to flush before the flash erases start. The commit's
+ * bus contention (~950 sector erases, 40-60 s) is thereby never
+ * visible — the transfer phase stays radio-receive-only. */
+static void panel_dark(bool dark)
+{
+    if (s_backlight != nullptr) {
+        if (dark) {
+            s_backlight->off();
+        } else {
+            s_backlight->on();
+        }
+        return;
+    }
+    if (esp_lv_adapter_lock(pdMS_TO_TICKS(5000)) == ESP_OK) {
+        dashboard_ui_set_screen_blank(dark);
+        esp_lv_adapter_unlock();
+        /* the overlay is applied by LVGL's own task; one coalesce
+         * period is enough for it to render + flush the black frame
+         * before the flash pass begins (the backlight path needs no
+         * wait — no frame has to be rendered to be invisible) */
+        if (dark) delay(1500);
+    }
+}
+
+/* PSRAM-backed staging sink: the whole image accumulates in one
+ * heap_caps SPIRAM allocation during the transfer (hashing as it
+ * goes, via the receiver's separate SHA seam); commit() is the ONE
+ * flash pass — Update.begin + write-all + end(true) — after the
+ * receiver has verified the staged bytes' SHA-256 against the offer.
+ * Update.end(true) runs the core's own image validation (magic byte +
+ * hash) as defense in depth before the bootable flag is set. */
+class PsramStagingSink : public OtaStagingSink {
 public:
+    size_t capacity() const override
+    {
+        /* the smaller of what PSRAM can hold above the headroom margin
+         * and the inactive OTA slot (queried WITHOUT opening the Update
+         * handle — this runs at offer time, before anything is staged) */
+        const esp_partition_t* part =
+            esp_ota_get_next_update_partition(nullptr);
+        const size_t slot = (part != nullptr) ? part->size : 0;
+        const size_t free_psram =
+            heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        const size_t stagable = (free_psram > PSRAM_HEADROOM_BYTES)
+                                    ? free_psram - PSRAM_HEADROOM_BYTES
+                                    : 0;
+        if (slot == 0) return stagable;
+        return (stagable < slot) ? stagable : slot;
+    }
+
     bool begin(size_t image_size) override
     {
-        /* Reserve the FULL inactive-partition size, not the offered
-         * image size: the offered size is a wire field and the writer
-         * must never truncate a legitimate image that happens to be
-         * larger than some earlier offer suggested. */
-        const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
-        if (part == nullptr) return false;
-        return Update.begin(part->size);
+        if (image_size > capacity()) return false;
+        free_buffer();
+        buf_ = (uint8_t*)heap_caps_malloc(image_size,
+                                          MALLOC_CAP_SPIRAM |
+                                              MALLOC_CAP_8BIT);
+        size_ = image_size;
+        used_ = 0;
+        return buf_ != nullptr;
     }
-    bool write(const uint8_t* data, size_t len) override
+
+    bool store(const uint8_t* data, size_t len) override
     {
-        /* Update's signature takes a non-const pointer but never writes
-         * through it (stream-style flash write); the cast is signature
-         * reconciliation, not a constness violation. */
-        return Update.write(const_cast<uint8_t*>(data), len) == len;
+        if (buf_ == nullptr || used_ + len > size_) return false;
+        memcpy(buf_ + used_, data, len);
+        used_ += len;
+        return true;
     }
-    bool finish() override
+
+    bool commit() override
     {
-        /* true = validate the written image (magic + hash) before
-         * setting the bootable flag; the receiver has ALREADY verified
-         * the SHA-256 against the offer, so this is a second,
-         * independent check */
-        return Update.end(true);
+        if (buf_ == nullptr || used_ != size_) return false;
+
+        /* Install-phase UX (spec-ota "Board UI", ticket 05): render the
+         * "Installing…" state BEFORE the panel goes dark — the view is
+         * buffered like every dashboard change and only applied by the
+         * 1 Hz coalesce timer, so give it a beat to apply + render one
+         * full frame, then blank, then write. The reboot restores the
+         * screen; a commit failure restores it here (the update view
+         * ends and the dashboard returns — the firmware never rebooted). */
+        if (esp_lv_adapter_lock(pdMS_TO_TICKS(5000)) == ESP_OK) {
+            dashboard_ui_set_ota_view(DASH_OTA_VIEW_INSTALLING, 100, nullptr);
+            esp_lv_adapter_unlock();
+        }
+        delay(2000);
+        panel_dark(true);
+
+        Serial.printf("[ota] install: committing %lu B to flash (panel dark; ~1 min)\n",
+                      (unsigned long)used_);
+        /* THE single flash pass of the whole update. Blocking by design:
+        * ~950 sector erases at ~45 ms apiece (~40-60 s total) on the
+        * shared Octal-SPI bus, all inside this one deliberately dark
+        * window instead of smeared across the transfer. The begin uses
+        * the STAGED size, not the full partition: the bytes are
+        * complete in RAM and already hash-verified against the offer,
+        * so there is nothing left to reserve headroom for. */
+        bool ok = Update.begin(used_) &&
+                  Update.write(buf_, used_) == used_ &&
+                  Update.end(true);
+        if (!ok) {
+            Serial.println("[ota] install: flash commit FAILED — discarding, no reboot");
+            Update.abort();
+        }
+
+        /* panel back: the reboot notice (~3 s, the receiver's pump) is
+         * visible again, and a failed commit ends in a live dashboard */
+        panel_dark(false);
+        free_buffer();
+        return ok;
     }
-    void abort() override
+
+    void abort() override { free_buffer(); }
+
+private:
+    void free_buffer()
     {
-        /* discard the partial write; the running firmware stays the
-         * bootable one (a rejected transfer never touches it) */
-        Update.abort();
+        if (buf_ != nullptr) {
+            heap_caps_free(buf_);
+            buf_ = nullptr;
+        }
+        size_ = 0;
+        used_ = 0;
     }
+
+    uint8_t* buf_ = nullptr;
+    size_t size_ = 0;   /* allocated capacity == the offered image size */
+    size_t used_ = 0;   /* bytes staged so far == the resume offset */
 };
 
 /* ---------- SHA-256: the ESP32 core's mbedtls (software; the S3's
@@ -116,7 +237,7 @@ public:
 
 /* ---------- adapters + logging ---------- */
 
-static UpdateWriter s_writer;
+static PsramStagingSink s_sink;
 static MbedtlsSha256 s_sha;
 static EspReboot s_reboot;
 
@@ -134,7 +255,7 @@ static bool s_pending_verify = false;
 
 void ota_board_init(void)
 {
-    ota_receiver_init(&s_writer, &s_sha, &s_reboot, ota_board_log);
+    ota_receiver_init(&s_sink, &s_sha, &s_reboot, ota_board_log);
 
     const esp_partition_t* running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;

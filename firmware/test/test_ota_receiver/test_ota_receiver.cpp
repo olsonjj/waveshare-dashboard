@@ -1,8 +1,16 @@
 /*
  * test_ota_receiver.cpp — host unit tests for the pure OTA receiver state
- * machine (src/ota_receiver.cpp). Flash, SHA-256 and reboot are in-memory
- * fakes behind the module's injected seams; each case pins one behavior
- * the spec (specs/spec-ota.md) demands of the board half of the protocol.
+ * machine (src/ota_receiver.cpp). Staging sink, SHA-256 and reboot are
+ * in-memory fakes behind the module's injected seams; each case pins one
+ * behavior the spec (specs/spec-ota.md) demands of the board half of the
+ * protocol.
+ *
+ * Ticket 05 (PSRAM-staged install) reshaped the sink seam: the image is
+ * STAGED in the sink during offer/chunk/complete and committed to flash
+ * in ONE pass only after a hash-verified complete. The ordering pins
+ * therefore target the commit boundary: nothing may reach the sink's
+ * "flash" record before a verified complete, and commit() runs exactly
+ * once on the success path.
  */
 #include <unity.h>
 
@@ -17,29 +25,43 @@
 
 /* ---------------- fakes for the injected seams ---------------- */
 
-/* In-memory flash: records begun size, the exact byte stream (order is
- * the assertion target), and finish/abort counts. */
-class FakeWriter : public OtaFlashWriter {
+/* In-memory staging sink: the staged byte stream is what store()
+ * appends to (the RAM buffer on the board); `committed` is the record
+ * of the single flash pass — the assertion target for "no flash I/O
+ * before a verified complete". */
+class FakeSink : public OtaStagingSink {
 public:
-    std::vector<uint8_t> bytes;
+    size_t capacity_ = 1024 * 1024;   /* generous default; tests shrink it */
+    std::vector<uint8_t> staged;      /* store() appends here              */
+    std::vector<uint8_t> committed;   /* what commit() flashed             */
     size_t begun_size = 0;
-    int begin_calls = 0, finish_calls = 0, abort_calls = 0;
+    int begin_calls = 0, commit_calls = 0, abort_calls = 0;
     bool begin_ok = true;
-    bool fail_write = false;
+    bool fail_store = false;
+    bool fail_commit = false;
 
+    size_t capacity() const override { return capacity_; }
     bool begin(size_t image_size) override
     {
         begin_calls++;
         begun_size = image_size;
-        return begin_ok;
-    }
-    bool write(const uint8_t* data, size_t len) override
-    {
-        if (fail_write) return false;
-        bytes.insert(bytes.end(), data, data + len);
+        if (!begin_ok || image_size > capacity_) return false;
+        staged.clear();
         return true;
     }
-    bool finish() override { finish_calls++; return true; }
+    bool store(const uint8_t* data, size_t len) override
+    {
+        if (fail_store) return false;
+        staged.insert(staged.end(), data, data + len);
+        return true;
+    }
+    bool commit() override
+    {
+        commit_calls++;
+        if (fail_commit) return false;
+        committed = staged;
+        return true;
+    }
     void abort() override { abort_calls++; }
 };
 
@@ -201,38 +223,46 @@ void test_base64_decode_invalid_input(void)
     TEST_ASSERT_EQUAL_UINT(0, n);
 }
 
-/* 3. offer starts a transfer: resume reports the identity at offset 0;
- *    resume is absent (false) while idle. */
+/* 3. offer starts a transfer: the sink is sized at begin (capacity
+ *    validation + allocation), resume reports the identity at offset
+ *    0, resume is absent (false) while idle. */
 void test_offer_starts_transfer_resume_absent_when_idle(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
     const char* fw = nullptr;
     uint32_t off = 0;
 
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* idle */
 
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_offer("v1.2.3-gabcdef1", 6, sha_hex_of(payload_of("ABCDEF")).c_str()));
-    TEST_ASSERT_EQUAL_INT(1, w.begin_calls);
-    TEST_ASSERT_EQUAL_UINT(6, w.begun_size);
+    TEST_ASSERT_EQUAL_INT(1, s.begin_calls);
+    TEST_ASSERT_EQUAL_UINT(6, s.begun_size);
 
     TEST_ASSERT_TRUE(ota_receiver_resume(&fw, &off));
     TEST_ASSERT_EQUAL_STRING("v1.2.3-gabcdef1", fw);
     TEST_ASSERT_EQUAL_UINT(0, off);
+
+    /* end idle: this test leaves the transfer open by design, and the
+     * module state must not leak into the next test (each test binds
+     * its own stack fakes — a leaked active transfer would make the
+     * next init abort through a dangling seam pointer) */
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
 }
 
-/* 4. In-order chunks: every decoded byte reaches the writer, exactly
- *    once, in wire order; each ack carries the running total. */
-void test_in_order_chunks_written_through_writer(void)
+/* 4. In-order chunks are STAGED (store), never flashed: every decoded
+ *    byte reaches the sink's staging buffer exactly once, in wire
+ *    order; the commit record stays empty until a verified complete. */
+void test_in_order_chunks_staged_not_flashed(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "ABCDEFGHIJ";   /* 10 bytes: 3+3+3+1 */
     TEST_ASSERT_EQUAL_INT(OTA_OK,
@@ -246,19 +276,26 @@ void test_in_order_chunks_written_through_writer(void)
         TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(offs[i], enc.c_str(), &ack));
         TEST_ASSERT_EQUAL_UINT(offs[i] + (i == 3 ? 1 : 3), ack);
     }
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(image, w.bytes.data(), 10);
-    TEST_ASSERT_EQUAL_UINT(10, w.bytes.size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(image, s.staged.data(), 10);
+    TEST_ASSERT_EQUAL_UINT(10, s.staged.size());
+    /* the ticket's core pin: ZERO flash I/O during the transfer */
+    TEST_ASSERT_EQUAL_INT(0, s.commit_calls);
+    TEST_ASSERT_TRUE(s.committed.empty());
     TEST_ASSERT_EQUAL_INT(0, r.requests);
+
+    /* end idle (see test 3): close the transfer AFTER the pins above */
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
 }
 
-/* 5. complete → verify → reboot ONLY on success: a matching digest
- *    commits the image and requests exactly one reboot. */
-void test_complete_success_commits_and_reboots_once(void)
+/* 5. complete → verify → commit → reboot ONLY on success: a matching
+ *    digest commits the staged image in exactly ONE flash pass and
+ *    requests exactly one reboot. */
+void test_complete_success_commits_once_and_reboots_once(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "a complete image";
     std::vector<uint8_t> p = payload_of(image);
@@ -270,8 +307,9 @@ void test_complete_success_commits_and_reboots_once(void)
     TEST_ASSERT_EQUAL_UINT(p.size(), ack);
 
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
-    TEST_ASSERT_EQUAL_INT(1, w.finish_calls);
-    TEST_ASSERT_EQUAL_INT(0, w.abort_calls);
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);   /* the ONE flash pass */
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p.data(), s.committed.data(), p.size());
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);
     TEST_ASSERT_EQUAL_INT(1, r.requests);   /* the ONE success → reboot path */
 
     /* terminal: no transfer survives acceptance */
@@ -280,13 +318,14 @@ void test_complete_success_commits_and_reboots_once(void)
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));
 }
 
-/* 6. Hash mismatch → explicit reject, image discarded, NO reboot. */
-void test_hash_mismatch_rejects_no_reboot(void)
+/* 6. Hash mismatch → explicit reject, staged image discarded, NO flash
+ *    pass at all, NO reboot. */
+void test_hash_mismatch_no_commit_no_reboot(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "corrupt me";
     std::string good = sha_hex_of(payload_of(image));
@@ -298,21 +337,23 @@ void test_hash_mismatch_rejects_no_reboot(void)
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_HASH_MISMATCH, ota_receiver_complete());
 
-    TEST_ASSERT_EQUAL_INT(0, r.requests);      /* never on a bad image */
-    TEST_ASSERT_TRUE(w.abort_calls >= 1);      /* partial write discarded */
-    TEST_ASSERT_EQUAL_INT(0, w.finish_calls);
+    TEST_ASSERT_EQUAL_INT(0, s.commit_calls);   /* nothing was flashed */
+    TEST_ASSERT_TRUE(s.committed.empty());
+    TEST_ASSERT_EQUAL_INT(0, r.requests);       /* never on a bad image */
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);       /* staging buffer freed */
     const char* fw = nullptr;
     uint32_t off = 0;
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* state cleared */
 }
 
-/* 7. Truncated transfer (complete before size bytes) → reject, no reboot. */
+/* 7. Truncated transfer (complete before size bytes) → reject, no flash
+ *    pass, no reboot. */
 void test_truncated_complete_rejects_no_reboot(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "AB";   /* offer says 10, only 2 ever arrive */
     TEST_ASSERT_EQUAL_INT(OTA_OK,
@@ -322,18 +363,20 @@ void test_truncated_complete_rejects_no_reboot(void)
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
 
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(0, s.commit_calls);
     TEST_ASSERT_EQUAL_INT(0, r.requests);
-    TEST_ASSERT_TRUE(w.abort_calls >= 1);
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);
 }
 
-/* 8. In-session reconnect: RAM-only state survives, resume reports the
+/* 8. In-session reconnect: RAM-only state survives (the staged buffer
+ *    included — the server resumes right into it), resume reports the
  *    next expected offset, and the transfer still completes. */
 void test_resume_offset_reported_after_in_session_reconnect(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "0123456789";   /* 10 bytes, two 5-byte chunks */
     std::vector<uint8_t> p = payload_of(image);
@@ -346,7 +389,9 @@ void test_resume_offset_reported_after_in_session_reconnect(void)
     TEST_ASSERT_EQUAL_UINT(5, ack);
 
     /* socket drops and reconnects: nothing resets, hello can say where
-     * to pick up (this is the ota_resume field of the wire shape). */
+     * to pick up (this is the ota_resume field of the wire shape) — the
+     * staged prefix survives in the sink exactly as it does on the
+     * board's PSRAM buffer. */
     const char* fw = nullptr;
     uint32_t off = 0;
     TEST_ASSERT_TRUE(ota_receiver_resume(&fw, &off));
@@ -357,20 +402,20 @@ void test_resume_offset_reported_after_in_session_reconnect(void)
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(5, c2.c_str(), &ack));
     TEST_ASSERT_EQUAL_UINT(10, ack);
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p.data(), s.committed.data(), p.size());
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* 9. Bad chunk offset (desync/duplicate) → explicit reject, transfer
- *    intact so the server can continue from the right offset. */
 /* progress probe: the update view's data source — false when idle
  * (also the null-pointer "is a transfer active" probe), received/size
  * while one is in flight, false again once it completes. */
 void test_progress_tracks_transfer_lifecycle(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     uint32_t received = 0, size = 0;
     TEST_ASSERT_FALSE(ota_receiver_progress(&received, &size));
@@ -399,12 +444,14 @@ void test_progress_tracks_transfer_lifecycle(void)
     TEST_ASSERT_FALSE(ota_receiver_progress(&received, &size));
 }
 
+/* 9. Bad chunk offset (desync/duplicate) → explicit reject, transfer
+ *    intact so the server can continue from the right offset. */
 void test_bad_offset_chunk_rejected_transfer_kept(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     const char* image = "ABCDEF";
     std::vector<uint8_t> p = payload_of(image);
@@ -420,7 +467,7 @@ void test_bad_offset_chunk_rejected_transfer_kept(void)
     /* duplicate */
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_BAD_OFFSET,
         ota_receiver_chunk(0, b64_of("ABC").c_str(), &ack));
-    TEST_ASSERT_EQUAL_UINT(3, w.bytes.size());   /* nothing extra written */
+    TEST_ASSERT_EQUAL_UINT(3, s.staged.size());   /* nothing extra staged */
 
     /* the transfer is still alive: the correct chunk completes it */
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(3, b64_of("DEF").c_str(), &ack));
@@ -431,14 +478,14 @@ void test_bad_offset_chunk_rejected_transfer_kept(void)
 
 /* 10. Oversized / malformed chunk payloads: more than OTA_CHUNK_BINARY_MAX
  *     decoded bytes, invalid base64, zero-length chunks, and bytes past
- *     the offered size are all rejected without touching flash or the
- *     offset. */
+ *     the offered size are all rejected without touching the staging
+ *     buffer or the offset. */
 void test_oversized_and_malformed_chunks_rejected(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     std::vector<uint8_t> big(OTA_CHUNK_BINARY_MAX + 1, 0x5A);
     TEST_ASSERT_EQUAL_INT(OTA_OK,
@@ -453,12 +500,12 @@ void test_oversized_and_malformed_chunks_rejected(void)
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_CHUNK,
         ota_receiver_chunk(0, "not!base64", &ack));
     /* zero-length chunk: never a legitimate wire message — accepting it
-     * would write nothing yet ack "progress" */
+     * would store nothing yet ack "progress" */
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_CHUNK,
         ota_receiver_chunk(0, "", &ack));
     /* ack untouched by a rejected chunk */
     TEST_ASSERT_EQUAL_UINT(77, ack);
-    TEST_ASSERT_TRUE(w.bytes.empty());
+    TEST_ASSERT_TRUE(s.staged.empty());
 
     /* the maximum legal chunk size is accepted */
     std::vector<uint8_t> max_chunk(OTA_CHUNK_BINARY_MAX, 0x5A);
@@ -482,9 +529,13 @@ void test_oversized_and_malformed_chunks_rejected(void)
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_CHUNK,
         ota_receiver_chunk(0, b64_of("past the end").c_str(), &ack));
     TEST_ASSERT_EQUAL_UINT(0, ack);   /* out-param untouched by the reject */
-    /* the new transfer wrote nothing: the fake's record is cumulative
-     * across transfers, so it still holds only the accepted max chunk */
-    TEST_ASSERT_EQUAL_UINT(OTA_CHUNK_BINARY_MAX, w.bytes.size());
+    /* the new transfer staged nothing (begin cleared the buffer, the
+     * rejected chunk stored nothing) and nothing was ever flashed */
+    TEST_ASSERT_TRUE(s.staged.empty());
+    TEST_ASSERT_TRUE(s.committed.empty());
+
+    /* end idle (see test 3): the 8-byte transfer is still open */
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
 }
 
 /* 11. chunk/complete without a live offer → explicit reject; an offer
@@ -492,10 +543,10 @@ void test_oversized_and_malformed_chunks_rejected(void)
  *     outcome (never misreported as "no transfer in progress"). */
 void test_ops_without_transfer_rejected(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     uint32_t ack;
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER,
@@ -511,19 +562,19 @@ void test_ops_without_transfer_rejected(void)
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER, ota_receiver_complete());
 
     /* re-binding the seams restores normal (still idle) behavior */
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER, ota_receiver_complete());
-    TEST_ASSERT_TRUE(w.bytes.empty());
+    TEST_ASSERT_TRUE(s.staged.empty());
     TEST_ASSERT_EQUAL_INT(0, r.requests);
 }
 
 /* 12. Duplicate offer mid-transfer → reject; the original survives. */
 void test_duplicate_offer_rejected_original_kept(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_offer("v1.0.0-g0000000", 3, sha_hex_of(payload_of("ABC")).c_str()));
@@ -533,17 +584,17 @@ void test_duplicate_offer_rejected_original_kept(void)
     uint32_t ack;
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of("ABC").c_str(), &ack));
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
-    TEST_ASSERT_EQUAL_INT(1, w.begin_calls);   /* the second offer wrote nothing */
+    TEST_ASSERT_EQUAL_INT(1, s.begin_calls);   /* the second offer staged nothing */
 }
 
 /* 13. Malformed offers (bad hash hex, empty fw) reject without starting;
  *     a valid offer afterwards still works. */
 void test_malformed_offer_rejected_then_valid_offer_works(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    ota_receiver_init(&w, &h, &r, test_log);
+    ota_receiver_init(&s, &h, &r, test_log);
 
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_OFFER,
         ota_receiver_offer("v1.0.0-g0000000", 3, "not-hex"));
@@ -554,21 +605,55 @@ void test_malformed_offer_rejected_then_valid_offer_works(void)
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_OFFER,
         ota_receiver_offer("v1.0.0-g0000000", 0,
                            sha_hex_of(payload_of("ABC")).c_str()));   /* empty image */
-    TEST_ASSERT_EQUAL_INT(0, w.begin_calls);
+    TEST_ASSERT_EQUAL_INT(0, s.begin_calls);
 
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_offer("v1.0.0-g0000000", 3, sha_hex_of(payload_of("ABC")).c_str()));
+
+    /* end idle (see test 3): the valid offer is still open */
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
 }
 
-/* 14. A flash write failure mid-transfer aborts it: no finish, no
- *     reboot, no resume — the running firmware stays untouched. */
-void test_write_error_aborts_transfer(void)
+/* 14. Capacity guard: an offer larger than the sink can hold is
+ *     rejected UP FRONT (its own outcome, sink never begun — never
+ *     after a full transfer), and a subsequent smaller offer works. */
+void test_offer_larger_than_sink_capacity_rejected_up_front(void)
 {
-    FakeWriter w;
+    FakeSink s;
     FakeSha256 h;
     FakeReboot r;
-    w.fail_write = true;
-    ota_receiver_init(&w, &h, &r, test_log);
+    s.capacity_ = 16;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_TOO_LARGE,
+        ota_receiver_offer("v1.0.0-g0000000", 17,
+                           sha_hex_of(payload_of("0123456789ABCDEF!")).c_str()));
+    TEST_ASSERT_EQUAL_INT(0, s.begin_calls);   /* rejected before begin */
+    const char* fw = nullptr;
+    uint32_t off = 0;
+    TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* nothing started */
+
+    /* a fitting offer is accepted and completes normally */
+    const char* image = "0123456789ABCDEF";   /* exactly 16 bytes */
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_INT(1, r.requests);
+}
+
+/* 15. A staging (store) failure mid-transfer aborts it: no commit, no
+ *     reboot, no resume — the running firmware stays untouched. */
+void test_store_error_aborts_transfer(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    s.fail_store = true;
+    ota_receiver_init(&s, &h, &r, test_log);
 
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_offer("v1.0.0-g0000000", 3, sha_hex_of(payload_of("ABC")).c_str()));
@@ -576,15 +661,78 @@ void test_write_error_aborts_transfer(void)
     uint32_t ack;
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_WRITE_ERROR,
         ota_receiver_chunk(0, b64_of("ABC").c_str(), &ack));
-    TEST_ASSERT_TRUE(w.abort_calls >= 1);
-    TEST_ASSERT_EQUAL_INT(0, w.finish_calls);
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);
+    TEST_ASSERT_EQUAL_INT(0, s.commit_calls);
     TEST_ASSERT_EQUAL_INT(0, r.requests);
     const char* fw = nullptr;
     uint32_t off = 0;
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));
 }
 
-/* 15. Outcome details: every reject has non-empty peer-visible wording
+/* 16. Commit failure (the single flash pass fails) → reject + NO
+ *     reboot: the running firmware is untouched and the transfer is
+ *     cleared (the staging buffer freed, nothing resumable). */
+void test_commit_failure_rejects_no_reboot(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    s.fail_commit = true;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "verified but uncommittable";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
+
+    /* the hash matched, so commit was attempted — and only it failed */
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_WRITE_ERROR, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);       /* staging buffer freed */
+    TEST_ASSERT_EQUAL_INT(0, r.requests);       /* NO reboot on a failed install */
+    const char* fw = nullptr;
+    uint32_t off = 0;
+    TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* state cleared */
+}
+
+/* 17. Re-init mid-transfer (the board's once-at-boot init makes this
+ *     board-unreachable, but the harness binds fresh stack fakes per
+ *     test, so the module must survive it deterministically): the
+ *     active transfer's staging buffer is freed (abort, not stranded),
+ *     the receiver resets to idle, and the same sink accepts a fresh
+ *     transfer afterwards. */
+void test_reinit_mid_transfer_frees_staged_buffer(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "0123456789";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    uint32_t ack;
+    std::string c1 = b64((const uint8_t*)image, 5);
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, c1.c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);
+
+    ota_receiver_init(&s, &h, &r, test_log);   /* rebind the same seams */
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);   /* staged buffer freed, not stranded */
+    TEST_ASSERT_FALSE(ota_receiver_resume(nullptr, nullptr));   /* idle again */
+
+    /* the sink is usable again: a fresh transfer completes normally */
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v2.0.0-g2222222", p.size(), sha_hex_of(p).c_str()));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_INT(1, r.requests);
+}
+
+/* 18. Outcome details: every reject has non-empty peer-visible wording
  *     (the ota_status "detail" field must never be a bare enum). */
 void test_outcome_details_are_words(void)
 {
@@ -592,7 +740,7 @@ void test_outcome_details_are_words(void)
         OTA_REJECT_HASH_MISMATCH, OTA_REJECT_TRUNCATED, OTA_REJECT_WRITE_ERROR,
         OTA_REJECT_BAD_OFFSET, OTA_REJECT_MALFORMED_CHUNK,
         OTA_REJECT_MALFORMED_OFFER, OTA_REJECT_NO_TRANSFER,
-        OTA_REJECT_NOT_READY, OTA_REJECT_IN_PROGRESS,
+        OTA_REJECT_NOT_READY, OTA_REJECT_IN_PROGRESS, OTA_REJECT_TOO_LARGE,
     };
     for (size_t i = 0; i < sizeof(outcomes) / sizeof(outcomes[0]); i++) {
         const char* d = ota_outcome_detail(outcomes[i]);
@@ -608,9 +756,9 @@ int main(void)
     RUN_TEST(test_base64_decode_padding_variants);
     RUN_TEST(test_base64_decode_invalid_input);
     RUN_TEST(test_offer_starts_transfer_resume_absent_when_idle);
-    RUN_TEST(test_in_order_chunks_written_through_writer);
-    RUN_TEST(test_complete_success_commits_and_reboots_once);
-    RUN_TEST(test_hash_mismatch_rejects_no_reboot);
+    RUN_TEST(test_in_order_chunks_staged_not_flashed);
+    RUN_TEST(test_complete_success_commits_once_and_reboots_once);
+    RUN_TEST(test_hash_mismatch_no_commit_no_reboot);
     RUN_TEST(test_truncated_complete_rejects_no_reboot);
     RUN_TEST(test_resume_offset_reported_after_in_session_reconnect);
     RUN_TEST(test_progress_tracks_transfer_lifecycle);
@@ -619,7 +767,10 @@ int main(void)
     RUN_TEST(test_ops_without_transfer_rejected);
     RUN_TEST(test_duplicate_offer_rejected_original_kept);
     RUN_TEST(test_malformed_offer_rejected_then_valid_offer_works);
-    RUN_TEST(test_write_error_aborts_transfer);
+    RUN_TEST(test_offer_larger_than_sink_capacity_rejected_up_front);
+    RUN_TEST(test_store_error_aborts_transfer);
+    RUN_TEST(test_commit_failure_rejects_no_reboot);
+    RUN_TEST(test_reinit_mid_transfer_frees_staged_buffer);
     RUN_TEST(test_outcome_details_are_words);
     return UNITY_END();
 }

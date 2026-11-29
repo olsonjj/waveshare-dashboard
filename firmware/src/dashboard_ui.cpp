@@ -234,6 +234,7 @@ static lv_obj_t *s_ota_view = nullptr;      /* full-screen "Updating Firmware" v
 static lv_obj_t *s_ota_title_lbl = nullptr;  /* view title (Updating Firmware / Rebooting) */
 static lv_obj_t *s_ota_prog_lbl = nullptr;   /* view percent label */
 static lv_obj_t *s_ota_reconn_lbl = nullptr; /* view Reconnecting... line (link down mid-transfer) */
+static lv_obj_t *s_screen_blank = nullptr;   /* full-screen black cover: install-phase fallback blank */
 static lv_obj_t *s_fw_lbl = nullptr;         /* tiny firmware-identity label, bottom-right */
 
 /* ---- coalesced update buffers ---------------------------------------
@@ -1197,9 +1198,16 @@ static void coalesce_timer_cb(lv_timer_t *)
                 lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
             } else {
                 /* REBOOT swaps the title and drops the percent line (the
-                 * image is verified; the restart is the only step left) */
+                 * image is verified; the restart is the only step left).
+                 * INSTALLING likewise (the flash pass is the only step
+                 * left — and the panel goes dark for it anyway, so the
+                 * state is a one-frame notice rendered just before). */
                 if (s_pend_ota.state == DASH_OTA_VIEW_REBOOT) {
                     lv_label_set_text(s_ota_title_lbl, "Rebooting");
+                    lv_obj_add_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
+                } else if (s_pend_ota.state == DASH_OTA_VIEW_INSTALLING) {
+                    lv_label_set_text(s_ota_title_lbl, "Installing...");
                     lv_obj_add_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
                 } else {
@@ -1304,6 +1312,23 @@ void dashboard_ui_init(void)
     lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
 
+    /* --- install-phase blank (ticket 05): an opaque black cover ABOVE
+     * even the update view, the fallback for boards with no backlight
+     * driver — the commit's flash-erase bus contention must never be
+     * visible (the primary path turns the backlight off instead; see
+     * ota_board.cpp panel_dark). Created LAST so it stacks above
+     * everything; applied immediately by its setter, not coalesced. --- */
+    s_screen_blank = lv_obj_create(scr);
+    lv_obj_set_size(s_screen_blank, 800, 480);
+    lv_obj_set_pos(s_screen_blank, 0, 0);
+    lv_obj_set_style_bg_color(s_screen_blank, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_screen_blank, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_screen_blank, 0, 0);
+    lv_obj_set_style_pad_all(s_screen_blank, 0, 0);
+    lv_obj_clear_flag(s_screen_blank,
+                      LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
+
     select_tab(0);
     lv_timer_create(coalesce_timer_cb, 1000, NULL);
 }
@@ -1354,6 +1379,20 @@ void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw)
     } else {
         s_pend_ota.fw[0] = '\0';
     }
+}
+
+/* Install-phase blank hook (ota_board's panel_dark fallback): applies
+ * IMMEDIATELY — the caller is about to block the data task through the
+ * commit's ~1-minute flash pass, so a coalesce-timer latency would let
+ * the first erases land on a lit panel. Must be called with the LVGL
+ * adapter lock held. */
+void dashboard_ui_set_screen_blank(bool blank)
+{
+    if (s_screen_blank == nullptr) return;
+    if (blank)
+        lv_obj_clear_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* Public setter: buffers only — applied by the 1 Hz coalesce timer, so

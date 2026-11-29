@@ -14,6 +14,13 @@
 //! same socket — interleaved with the unchanged 1 s screen-state
 //! pushes. A connection that never transmits (a legacy pre-OTA board)
 //! sees exactly zero OTA lines and the same 1 s stream as before.
+//! Ticket 05 adds ONE pause to that interleave: between the server's
+//! `complete` and the board's `done`/`rejected`, the 1 s screen pushes
+//! stop (the board's install pass blocks its single data task for
+//! ~40-60 s; pushing into its full TCP window would trip the 2 s write
+//! timeout and kill the connection mid-install on EVERY update — and
+//! the screen lines are useless behind the board's update view anyway).
+//! Purely server-side push-loop behavior: no protocol/wire change.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,6 +45,25 @@ pub fn now_epoch() -> i64 {
 /// (OTA `Send` writes), so writes serialize on the stream mutex and the
 /// two flows interleave on the wire in arrival order.
 type SharedConn = Arc<Mutex<TcpStream>>;
+
+/// The install-phase push pause (ticket 05): `Some((armed_at,
+/// conn_id))` while the board that received `complete` is in its commit
+/// pass. The pusher skips screen writes while armed (and enforces the
+/// bounded timeout itself, so a silent board can never mute the stream
+/// forever); the arming connection's reader disarms it on
+/// done/rejected or on its own exit, and the accept loop clears it for
+/// every fresh connection. `conn_id` tokenizes the pause so a stale
+/// reader thread (an already-replaced connection winding down) can
+/// never clear a pause a NEW connection armed.
+type PushPause = Arc<Mutex<Option<(Instant, u64)>>>;
+
+/// How long the pusher stays muted after `complete` without a
+/// done/rejected: a safe multiple of the worst-case install pass
+/// (~950 sector erases ≈ 40-60 s on this hardware) — 5× headroom covers
+/// a slow image plus retries, while staying bounded so a board that
+/// died mid-install gets its stream (and its write-failure cleanup)
+/// back within minutes.
+const OTA_PUSH_PAUSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// OTA state for `serve_with_ota`: the pacing params plus the verified
 /// release to offer. `None` (section disabled / no verified release
@@ -67,11 +93,15 @@ pub fn serve_with_ota(
     // connections for the server's whole session: the expectation the
     // next hello must meet (identity_mismatch_log above).
     let done_fw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // The install-phase push pause (see PushPause above): armed by the
+    // connection that sent `complete`, disarmed by its final status.
+    let push_pause: PushPause = Arc::new(Mutex::new(None));
 
     // pusher: drift-corrected 1 s tick
     {
         let state = state.clone();
         let current = current.clone();
+        let push_pause = push_pause.clone();
         thread::spawn(move || {
             let mut next = Instant::now() + Duration::from_secs(1);
             loop {
@@ -91,6 +121,30 @@ pub fn serve_with_ota(
                     buckets::rollover_if_new_date(&mut st, &lp.date);
                     ScreenState::from_day(&st, epoch).to_json_line()
                 };
+
+                // install pause (ticket 05): checked AFTER the rollover +
+                // state snapshot above so the server's own state stays
+                // correct even when an install straddles local midnight —
+                // only the socket WRITE is skipped. Expire a stale pause
+                // loudly instead of muting the stream forever.
+                let paused = {
+                    let mut p = push_pause.lock().unwrap_or_else(|e| e.into_inner());
+                    match *p {
+                        Some((armed_at, _)) if armed_at.elapsed() < OTA_PUSH_PAUSE_TIMEOUT => true,
+                        Some((armed_at, _)) => {
+                            println!(
+                                "[ota] install pause expired after {:?} without done/rejected — resuming screen pushes",
+                                armed_at.elapsed()
+                            );
+                            *p = None;
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                if paused {
+                    continue;
+                }
                 // take the connection by Arc so the `current` lock is not
                 // held across the (bounded) write — the accept loop can
                 // replace the connection while a slow write is in flight
@@ -123,6 +177,7 @@ pub fn serve_with_ota(
         });
     }
 
+    let mut next_conn_id: u64 = 0;
     loop {
         let (stream, peer) = listener.accept()?;
         // A half-open client (board stops reading while TCP stays open)
@@ -134,6 +189,12 @@ pub fn serve_with_ota(
         println!("[push] board connected from {peer}");
 
         let conn: SharedConn = Arc::new(Mutex::new(stream));
+        next_conn_id += 1;
+        let conn_id = next_conn_id;
+        // a fresh connection is by definition not mid-install: whatever
+        // pause a previous connection armed (that board rebooted, or
+        // dropped and reconnected) must not mute the new stream
+        *push_pause.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         // OTA: one engine per connection — state must never leak across
         // connections (what survives a reconnect arrives in the next
@@ -161,11 +222,12 @@ pub fn serve_with_ota(
             let params = ota_state.params.clone();
             let release = ota_state.release.clone();
             let done_fw = done_fw.clone();
+            let push_pause = push_pause.clone();
             let conn = conn.clone();
             thread::spawn(move || {
                 let mut engine = OtaEngine::new(params, release);
                 engine.on_connect();
-                board_reader(read_half, conn, &mut engine, &done_fw, &peer.to_string());
+                board_reader(read_half, conn, &mut engine, &done_fw, &peer.to_string(), &push_pause, conn_id);
             });
         }
 
@@ -183,6 +245,16 @@ pub fn serve_with_ota(
     }
 }
 
+/// Disarm the push pause iff this connection armed it (the token guard:
+/// a stale reader thread winding down after a replacement connection
+/// was accepted must never clear a pause the NEW connection armed).
+fn disarm_pause_if_ours(push_pause: &PushPause, conn_id: u64) {
+    let mut p = push_pause.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*p, Some((_, id)) if id == conn_id) {
+        *p = None;
+    }
+}
+
 /// The per-connection board→server line loop. Parse errors are logged
 /// and ignored — never fatal: a malformed line must not break the 1 s
 /// screen-state stream on the same socket (additive-contract
@@ -193,13 +265,23 @@ fn board_reader(
     engine: &mut OtaEngine,
     done_fw: &Mutex<Option<String>>,
     peer: &str,
+    push_pause: &PushPause,
+    conn_id: u64,
 ) {
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return, // board closed / dropped: this thread winds down
+            Ok(0) | Err(_) => {
+                // board closed / dropped: this thread winds down. If
+                // this connection armed the push pause (board died
+                // mid-install), disarm it now — the accept loop and the
+                // pause timeout would both recover eventually, but the
+                // stream should resume as soon as the board is gone.
+                disarm_pause_if_ours(push_pause, conn_id);
+                return;
+            }
             Ok(_) => {}
         }
 
@@ -236,6 +318,23 @@ fn board_reader(
             }
         };
 
+        // Install-phase push pause (ticket 05), part 1 — ARM before the
+        // events are written: the engine's awaiting_final_status() is
+        // already true for the batch that carries `complete`, and
+        // arming after the write loop leaves a (µs-wide but real) window
+        // for the 1 Hz pusher to slip a screen line into the install —
+        // the integration suite asserts hard silence there, so the
+        // arming must be race-free by construction, not by timing.
+        if engine.awaiting_final_status() {
+            let mut p = push_pause.lock().unwrap_or_else(|e| e.into_inner());
+            if p.is_none() {
+                println!(
+                    "[ota] install phase: pausing 1 s screen pushes until done/rejected (bounded at {OTA_PUSH_PAUSE_TIMEOUT:?})"
+                );
+                *p = Some((Instant::now(), conn_id));
+            }
+        }
+
         for ev in events {
             match ev {
                 crate::ota::OtaEvent::Send(s) => {
@@ -244,11 +343,20 @@ fn board_reader(
                     let mut stream = conn.lock().unwrap_or_else(|e| e.into_inner());
                     if stream.write_all(s.as_bytes()).is_err() {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
+                        disarm_pause_if_ours(push_pause, conn_id);
                         return; // the board is gone; stop driving it
                     }
                 }
                 crate::ota::OtaEvent::Log(s) => println!("{s}"),
             }
+        }
+
+        // Install-phase push pause, part 2 — DISARM once the engine is
+        // no longer awaiting a final status (done/rejected arrived, or
+        // the transfer ended any other way): the token guard inside
+        // makes this a no-op unless this connection armed the pause.
+        if !engine.awaiting_final_status() {
+            disarm_pause_if_ours(push_pause, conn_id);
         }
     }
 }
