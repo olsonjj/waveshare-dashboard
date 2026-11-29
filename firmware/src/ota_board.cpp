@@ -178,15 +178,15 @@ void ota_board_reboot_pump(void)
     if (!s_reboot_pending) return;
     s_reboot_pending = false;   /* idempotent: this pump never runs twice */
 
-    /* the reboot notice: the pill text change from UPDATE to REBOOTING
+    /* the reboot notice: the view switches to its "Rebooting" state
      * (spec user story 5: the reboot is not a surprise). Bounded LVGL
      * lock, same contract as every dashboard setter; on lock failure
      * we reboot anyway — the notice is a courtesy, never a gate. */
     if (esp_lv_adapter_lock(pdMS_TO_TICKS(5000)) == ESP_OK) {
-        dashboard_ui_set_ota(DASH_OTA_REBOOTING);
+        dashboard_ui_set_ota_view(DASH_OTA_VIEW_REBOOT, 100, nullptr);
         esp_lv_adapter_unlock();
     }
-    /* let the 1 Hz coalesce timer apply + render the pill before the
+    /* let the 1 Hz coalesce timer apply + render the view before the
      * restart kills the UI task */
     delay(REBOOT_NOTICE_MS);
     Serial.println("[ota] rebooting into the new image");

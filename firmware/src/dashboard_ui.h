@@ -59,21 +59,26 @@ void dashboard_ui_set_history_mode(int mode);
  *  lock held. */
 void dashboard_ui_set_link(bool up);
 
-/** OTA header pill states (specs/spec-ota.md "Board UI": a minimal
- *  transfer indicator + reboot notice — no new tab, no new screen).
- *  The pill sits right of the HISTORY tab, additive to the header;
- *  when the NETWORK LOST pill is visible (mid-transfer socket drop)
- *  the OTA pill is suppressed — link-down wins (see coalesce_timer_cb). */
-#define DASH_OTA_HIDDEN 0
-#define DASH_OTA_ACTIVE 1 /* "UPDATE" while chunks are flowing */
-#define DASH_OTA_REBOOTING 2 /* the reboot notice just before restart */
+/** OTA update view (specs/spec-ota.md "Board UI", amended
+ *  2026-11-28 after device validation): while a transfer is in progress
+ *  the dashboard yields to a full-screen "Updating Firmware: <fw>"
+ *  view — title with the incoming release identity, progress percent,
+ *  a "Reconnecting..." line while the link is down mid-transfer, and
+ *  a "Rebooting" state for the ~3 s before the verified restart. The
+ *  live dashboard resumes on the new image's boot (or immediately
+ *  after a reject). The 1 s screen-state lines keep being parsed behind
+ *  the view but are not applied to it.
+ *  Buffers only — applied by the 1 Hz coalesce timer (≤1 s latency);
+ *  must be called with the LVGL adapter lock held. */
+#define DASH_OTA_VIEW_OFF     0 /* live dashboard — no transfer */
+#define DASH_OTA_VIEW_ACTIVE  1 /* "Updating Firmware: <fw>" + progress */
+#define DASH_OTA_VIEW_REBOOT  2 /* "Rebooting" — the pre-restart notice */
 
-/** Show/hide/retask the header OTA pill (see the DASH_OTA_* states).
- *  Edge-driven by push_client (only when the transfer state changes,
- *  never on the 1 s path) and by the reboot adapter's notice.
- *  Buffers only — applied by the 1 Hz coalesce timer (≤1 s latency),
- *  in the same frame as other updates. Must be called with the LVGL
- *  adapter lock held. */
-void dashboard_ui_set_ota(int state);
+/** Set the update view state (see DASH_OTA_VIEW_*). pct (0-100) is the
+ *  transfer's progress, sampled by push_client on its tick — never
+ *  per-chunk; it is displayed only in the ACTIVE state. fw is the
+ *  incoming release identity ("<tag>-g<sha7>"; null/empty renders the
+ *  plain title) — shown so the operator can read what is arriving. */
+void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw);
 
 #endif // DASHBOARD_UI_H

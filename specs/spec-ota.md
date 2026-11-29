@@ -55,10 +55,10 @@ hello line on the socket it already holds.
 ## User Stories
 
 1. As a homeowner, I want the dashboard to update its own firmware, so that no laptop or USB cable is ever needed at the device.
-2. As a homeowner, I want the dashboard to keep rendering normally (no tearing or ghost rows) while a firmware download is in progress, so that updates don't reintroduce the display corruption this project was built to eliminate.
+2. As a homeowner, I want an update to take over the screen with a clear "Updating Firmware" view (with progress) instead of a live dashboard fighting the transfer, so that the panel never shows corruption mid-update and the update reads as intentional. *(Amended 2026-11-28 after device validation: keeping the live dashboard rendering through the transfer produced visible artifacts — the owner replaced "keep rendering normally" with "yield the screen"; the no-corruption constraint is unchanged and now applies to the update view itself.)*
 3. As a homeowner, I want a failed or interrupted update to leave the board running its previous firmware, so that a flaky network or bad image never takes the dashboard down.
 4. As a homeowner, I want a bad new firmware to be automatically rolled back to the previous working version, so that the board heals itself without my intervention.
-5. As a homeowner, I want a brief on-screen indication while an update is downloading and just before the update reboot, so that the reboot isn't a surprise.
+5. As a homeowner, I want the update view to show progress while downloading and a "Rebooting" state just before the verified restart, so that the reboot isn't a surprise. (Amended with story 2 — the full-screen update view supersedes the original header-pill concept.)
 6. As a homeowner, I want a power blip during or right after an update to leave me with a working dashboard, so that updates are safe against outages.
 7. As an operator, I want firmware built reproducibly by CI on every tagged release, so that I never need a local toolchain to produce a flashable image.
 8. As an operator, I want releases hosted on GitHub as the single source of truth for firmware versions, so that version history is public and durable.
@@ -141,9 +141,8 @@ hello line on the socket it already holds.
   existing SQLite data directory.
 - **CI secrets:** the firmware's `secrets.h` (Wi-Fi + server address) is
   generated in CI from repository secrets at build time; it is never committed.
-- **Board UI:** a minimal header indicator during transfer and a reboot
-  notice just before restart — reuses the header/pill patterns; no new tab,
-  no new screen.
+- **Board UI (amended 2026-11-28 after device validation):** during a transfer the dashboard yields to a full-screen "Updating Firmware: <fw>" view — the title carries the incoming release identity, plus progress percent and a "Rebooting" state for the ~3 s before the verified restart. The 1 s screen-state lines keep arriving and parsing (they feed the staleness watchdog) but are not applied to the UI during a transfer; the live dashboard resumes on the new image's boot. A reject ends the view and restores the dashboard. Rationale: the owner's live-run showed render artifacts when per-second LVGL redraws competed with radio + flash-write bursts; a static update view removes the render pressure and reads as intentional. The header UPDATE pill and its NETWORK LOST dominance logic are retired with this change. Pacing (`ack_window`) remains the second lever: the update view must itself render cleanly — the step-7 zero-artifacts gate still applies.
+- **Firmware identity on screen (added 2026-11-28):** a tiny firmware-identity label (the embedded `<tag>-g<sha>` / `dev-<sha>` string) sits in the bottom-right corner of the dashboard, so an owner can read at a glance which build a board is running without the serial console.
 - **Exact-match versioning:** the board reports its embedded build identity;
   the server compares strings. No ordering logic, no semver.
 

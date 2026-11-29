@@ -176,6 +176,14 @@ bool ota_receiver_resume(const char** fw, uint32_t* offset)
     return true;
 }
 
+bool ota_receiver_progress(uint32_t* received, uint32_t* size)
+{
+    if (!g_active) return false;
+    if (received != nullptr) *received = g_received;
+    if (size != nullptr) *size = g_size;
+    return true;
+}
+
 OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
                               const char* sha256_hex)
 {

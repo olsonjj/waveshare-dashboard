@@ -150,13 +150,6 @@ public:
 
 /* ---------- OTA line routing (spec-ota wire shapes) ---------- */
 
-/* Desired header-pill state, updated only when ota lines arrive (the
- * transfer's edges: offer-accept shows it, reject/complete hides it).
- * Reconciled with the reported value on the tick path below — see
- * report_ota_pill — so a lock timeout can never drop a transition. */
-static int ota_pill_want = DASH_OTA_HIDDEN;
-static int ota_pill_reported = DASH_OTA_HIDDEN;
-
 /* One parsed "ota" object, routed through the pure dispatcher
  * (ota_wire.cpp) to the receiver, with the reply line (ota_ack /
  * ota_status) sent straight back on the same socket.
@@ -192,13 +185,6 @@ static void handle_ota_line(JsonDocument& doc)
      * watchdog reconnects with the resume offset — the transfer
      * self-heals instead of needing a reply retry path here */
     sock.write((const uint8_t*)reply, reply_len);
-
-    /* transfer-edge detection for the header pill: the receiver is
-     * active iff it can serve a resume (its own state probe) */
-    const char* rfw = nullptr;
-    uint32_t roff = 0;
-    ota_pill_want = ota_receiver_resume(&rfw, &roff) ? DASH_OTA_ACTIVE
-                                                     : DASH_OTA_HIDDEN;
 }
 
 static void process_line(char *line)
@@ -280,7 +266,16 @@ static void process_line(char *line)
     }
 
     /* bounded lock: a wedged LVGL task must never freeze the data layer —
-     * skip the UI update this second instead of waiting forever */
+     * skip the UI update this second instead of waiting forever.
+     *
+     * While a transfer is in progress the full-screen update view owns
+     * the screen (spec-ota "Board UI", amended 2026-11-28): the lines
+     * still parse — they feed the staleness watchdog, and chunk lines
+     * refresh it too — but the live dashboard must not redraw behind
+     * the view. The new image's boot re-seeds the dashboard from the
+     * live stream; a reject ends the view and normal updates resume. */
+    if (ota_receiver_progress(nullptr, nullptr)) return;
+
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) == ESP_OK) {
         dashboard_ui_set_solar(watts_now, wh_today, peak, wh_7day, upd);
         dashboard_ui_set_chart(kwh);
@@ -349,21 +344,34 @@ static void report_link(bool up)
     link_reported = up;
 }
 
-/* OTA pill: same edge-triggered, bounded-lock contract as report_link.
- * The desired state only changes when ota lines arrive (transfer
- * edges), so this is a no-op compare on every tick with no transfer —
- * but it also RE-DRIVES a transition whose lock timed out (the pill
- * can never get stuck one edge behind). */
-static void report_ota_pill(void)
+/* OTA update view: same edge-triggered, bounded-lock contract as
+ * report_link. The desired state is probed fresh from the receiver
+ * each tick (a RAM-flag compare when idle) so BOTH the transfer edges
+ * and the percent changes flow through here — the ota line handler
+ * above carries zero UI work, and a lock timeout re-drives the
+ * transition on the next tick (the view can never lag an edge). */
+static int ota_view_reported = DASH_OTA_VIEW_OFF;
+static uint8_t ota_view_pct_reported = 0;
+
+static void report_ota_view(void)
 {
-    if (ota_pill_want == ota_pill_reported) return;
+    uint32_t received = 0, size = 0;
+    bool active = ota_receiver_progress(&received, &size);
+    const char* fw = nullptr;   /* the incoming release identity for the view title */
+    if (active) ota_receiver_resume(&fw, nullptr);
+    int want = active ? DASH_OTA_VIEW_ACTIVE : DASH_OTA_VIEW_OFF;
+    uint8_t pct = 0;
+    if (active && size > 0)
+        pct = (uint8_t)(received >= size ? 100 : received * 100 / size);
+    if (want == ota_view_reported && pct == ota_view_pct_reported) return;
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) != ESP_OK) {
-        Serial.println("[push] ui lock TIMEOUT - ota pill update retried next tick");
+        Serial.println("[push] ui lock TIMEOUT - ota view update retried next tick");
         return;   /* edge NOT consumed — retry on the next tick */
     }
-    dashboard_ui_set_ota(ota_pill_want);
+    dashboard_ui_set_ota_view(want, pct, fw);
     esp_lv_adapter_unlock();
-    ota_pill_reported = ota_pill_want;
+    ota_view_reported = want;
+    ota_view_pct_reported = pct;
 }
 
 /* ---------- public API ---------- */
@@ -481,11 +489,11 @@ void push_client_tick(void)
      * up; the first boot handshake is tolerated; everything else alarms) */
     report_link(state == LINKED || (state == WIFI_CONNECTING && boot_grace));
 
-    /* OTA: reconcile the transfer pill's edge (no-op when idle), then
-     * pump the pending-verify self-validation — a RAM-flag early-out
-     * on every boot that did not arrive via OTA, and a couple of
-     * compares otherwise; never any radio or UI work. */
-    report_ota_pill();
+    /* OTA: reconcile the update view's state/percent (a no-op compare
+     * when idle), then pump the pending-verify self-validation — a RAM-
+     * flag early-out on every boot that did not arrive via OTA, and a
+     * couple of compares otherwise; never any radio or UI work. */
+    report_ota_view();
     ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
 
     /* a verified complete leaves the reboot flagged by the receiver's

@@ -118,9 +118,10 @@ re-fetches — or logs the fetch failure and serves **no** OTA.
    logged per chunk), then `[ota] board accepted the update offer`, and
    after the verify `[ota] board reports the update done — expecting
    it to reboot into the new build`.
-5. **On screen:** the `UPDATE` pill appears right of the HISTORY tab
-   while chunks flow (see step 5), the screen keeps rendering, then
-   the pill reads `REBOOTING` for ~3 s and the board restarts.
+5. **On screen:** the dashboard yields to the full-screen **update view**
+   — "Updating Firmware: v1.2.3-g<sha7>" with a rising percent — for the
+   whole transfer (see step 5), then switches to "Rebooting" for ~3 s
+   and the board restarts. The live dashboard returns on the new boot.
 6. The board comes back up on `v1.2.3-g<sha7>`: its new hello reports
    it, and the server logs `[ota] board is current on v1.2.3-g<sha7>` —
    **no second offer**. The boot log shows
@@ -183,35 +184,52 @@ the radio-budget constraint this repo was rearchitected around).
 1. Re-seed a release one identity newer than the board's running build
    (any new tag + rebuild works), restart the server, and power-cycle
    the board.
-2. **Watch the panel for the whole multi-minute transfer.** A pass is:
-   - the clock (top-right) keeps ticking every second,
-   - the chart now-line keeps moving, "Last updated" keeps refreshing,
-   - no torn rows, no ghost bands, no flicker beyond the pill
-     appearing,
-   - the `UPDATE` pill is up for the whole transfer.
+2. **Watch the update view for the whole multi-minute transfer.** A pass is:
+   - the view renders cleanly: title ("Updating Firmware: <release>"),
+     percent rising, no torn rows / ghost bands / flicker on the view
+     itself,
+   - a link drop mid-transfer shows "Reconnecting..." and the percent
+     resumes when the socket relinks (the transfer survives in RAM),
+   - the live dashboard never appears mid-transfer (it returns on the
+     new boot — the view owns the screen while chunks flow).
 3. Optionally run the panel-glitch watcher tooling from
    `docs/GHOSTING_INVESTIGATION.md` alongside the transfer, as in the
    original experiments.
-4. **If anything ghosts:** lower the pacing (`ack_window = 2`, then 1,
-   and/or `chunk_size = 1024` in `server/config.toml`), restart the
-   server, and repeat. Pacing is server-side precisely so this needs
+4. **If anything ghosts on the view:** lower the pacing (`ack_window = 2`,
+   then 1, and/or `chunk_size = 1024` in `server/config.toml`), restart
+   the server, and repeat. Pacing is server-side precisely so this needs
    no reflash — the full tuning procedure is step 7's pacing
-   experiment, which is also the gate for enabling auto mode.
+   experiment, which is also the gate for enabling auto mode. (The
+   update view already removed the render pressure — the 1 s dashboard
+   redraws no longer compete with the transfer — so this check is now
+   about the view itself and the raw radio/flash-write bursts.)
 
-## Step 5 — how to read the transfer indicator
+## Step 5 — how to read the update view
 
-- `UPDATE` (amber, right of the HISTORY tab): shown while a transfer
-  is active — from the accepted offer until it ends (reject or
-  complete). It is edge-driven and applied by the same 1 Hz coalesce
-  timer as every other header change, so it costs no extra frames.
-- `REBOOTING`: the same pill, retasked for ~3 s just before the
+While a transfer is in progress the dashboard yields to a full-screen
+update view (spec-ota "Board UI", amended 2026-11-28 after the live run
+showed render artifacts when the per-second dashboard competed with the
+transfer):
+
+- **"Updating Firmware: <release>"** with a rising percent: shown from
+  the accepted offer until the transfer ends. The title carries the
+  incoming release identity, so the operator can read what is arriving.
+  Applied by the same 1 Hz coalesce timer as every other change — the
+  percent label is the only thing refreshing, at most once per second.
+- **"Rebooting"**: the same view, retasked for ~3 s just before the
   verified-image restart, so the reboot is never a surprise.
-- If the link is lost mid-transfer, `NETWORK LOST` wins: the OTA pill
-  is suppressed while the link pill is visible (the two would overlap
-  in the header's right cluster, and the outage is the more urgent
-  signal). The transfer itself survives in RAM and resumes from the
-  reported offset when the socket relinks — at which point the
-  `UPDATE` pill reappears with it.
+- **"Reconnecting..."**: shown while the link is down mid-transfer. The
+  transfer itself survives in RAM and resumes from the reported offset
+  when the socket relinks.
+- A **reject** ends the view and restores the live dashboard
+  immediately (the board keeps running its current firmware).
+- The 1 s screen-state lines keep being parsed behind the view (they
+  feed the staleness watchdog) but are never applied to it; the live
+  dashboard returns on the new image's boot.
+- The tiny firmware-identity label in the dashboard's bottom-right
+  corner always shows the running build (`<tag>-g<sha7>` or
+  `dev-<sha>`), so the current version is readable without the serial
+  console.
 
 ## Step 6 — the CI release path (what a tag push produces)
 
@@ -323,8 +341,8 @@ server's pacing at the current defaults: `chunk_size = 2048`,
    - the server console: `offering …` → `board accepted the update
      offer` → `board reports the update done`, with timestamps — they
      give the transfer duration at this pacing;
-   - the step-4 eyeball pass: clock ticks every second, now-line moves,
-     no torn rows/ghost bands, `UPDATE` pill up throughout.
+   - the step-4 eyeball pass: the update view renders cleanly
+     (title/percent visible, rising), no torn rows/ghost bands.
 
 4. Keep the watchers running through the reboot and ~5 min into the new
    build — the pending-verify → `image self-validated` window is part
@@ -392,8 +410,8 @@ pacing values from step 7 (or the defaults — in which case keep
    `[ota] board reports the update done — expecting it to reboot into
    the new build`. **Board console:** the step-2 sequence (`offer
    accepted` → `image verified — requesting reboot` → `rebooting into
-   the new image`). **Screen:** the `UPDATE` pill through the transfer,
-   the `REBOOTING` notice, then the new build boots.
+   the new image`). **Screen:** the update view ("Updating Firmware:
+   <release>" + percent, then "Rebooting"), then the new build boots.
 3. **Expected, after the reboot:** the board's hello reports
    `v1.2.3-g<sha7>` and the server logs `[ota] board is current on
    v1.2.3-g<sha7>` (no second offer); the board console shows

@@ -362,6 +362,43 @@ void test_resume_offset_reported_after_in_session_reconnect(void)
 
 /* 9. Bad chunk offset (desync/duplicate) → explicit reject, transfer
  *    intact so the server can continue from the right offset. */
+/* progress probe: the update view's data source — false when idle
+ * (also the null-pointer "is a transfer active" probe), received/size
+ * while one is in flight, false again once it completes. */
+void test_progress_tracks_transfer_lifecycle(void)
+{
+    FakeWriter w;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&w, &h, &r, test_log);
+
+    uint32_t received = 0, size = 0;
+    TEST_ASSERT_FALSE(ota_receiver_progress(&received, &size));
+    TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr));
+
+    const char* image = "0123456789";   /* 10 bytes, two 5-byte chunks */
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v3.0.0-g3333333", p.size(), sha_hex_of(p).c_str()));
+
+    TEST_ASSERT_TRUE(ota_receiver_progress(&received, &size));
+    TEST_ASSERT_EQUAL_UINT(0, received);
+    TEST_ASSERT_EQUAL_UINT(p.size(), size);
+
+    uint32_t ack;
+    std::string c1 = b64((const uint8_t*)image, 5);
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, c1.c_str(), &ack));
+    TEST_ASSERT_TRUE(ota_receiver_progress(&received, &size));
+    TEST_ASSERT_EQUAL_UINT(5, received);
+
+    /* complete commits + clears: back to idle, no stale numbers */
+    std::string c2 = b64((const uint8_t*)image + 5, 5);
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(5, c2.c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, r.requests);
+    TEST_ASSERT_FALSE(ota_receiver_progress(&received, &size));
+}
+
 void test_bad_offset_chunk_rejected_transfer_kept(void)
 {
     FakeWriter w;
@@ -576,6 +613,7 @@ int main(void)
     RUN_TEST(test_hash_mismatch_rejects_no_reboot);
     RUN_TEST(test_truncated_complete_rejects_no_reboot);
     RUN_TEST(test_resume_offset_reported_after_in_session_reconnect);
+    RUN_TEST(test_progress_tracks_transfer_lifecycle);
     RUN_TEST(test_bad_offset_chunk_rejected_transfer_kept);
     RUN_TEST(test_oversized_and_malformed_chunks_rejected);
     RUN_TEST(test_ops_without_transfer_rejected);

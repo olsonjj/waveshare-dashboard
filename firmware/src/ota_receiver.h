@@ -99,6 +99,14 @@ void ota_receiver_init(OtaFlashWriter* writer, OtaSha256* sha,
  * nothing to resume. */
 bool ota_receiver_resume(const char** fw, uint32_t* offset);
 
+/* Transfer progress for the update view (spec-ota "Board UI"): true
+ * and yields bytes received so far + the offered image size while a
+ * transfer is active; false when idle (outputs untouched, null
+ * pointers allowed — used as an "is a transfer in progress" probe).
+ * A polling interface: the wiring layer samples it on its tick to pace
+ * the full-screen update view's percent, never per-chunk. */
+bool ota_receiver_progress(uint32_t* received, uint32_t* size);
+
 /* ota "offer": {"op":"offer","fw":"<tag-gsha>","size":N,"sha256":"<hex>"}.
  * Accepts and starts writing (writer.begin). */
 OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,

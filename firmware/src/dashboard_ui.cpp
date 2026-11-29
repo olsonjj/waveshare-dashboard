@@ -17,6 +17,7 @@
 #include <time.h>
 #include "dashboard_ui.h"
 #include "ui_tokens.h"
+#include "fw_version.h"   /* generated build identity (tiny corner label) */
 
 #include <cstdint>
 #include <cstdio>
@@ -229,7 +230,11 @@ static lv_obj_t *s_yield_7d_lbl = nullptr;    /* 7 Day Yield bottom stat (kWh) *
 static lv_obj_t *s_yield_unit_lbl = nullptr;  /* kWh unit; re-aligned each update */
 static lv_obj_t *s_power_upd_lbl = nullptr;  /* last-updated pill label */
 static lv_obj_t *s_link_pill = nullptr;      /* header NETWORK LOST pill */
-static lv_obj_t *s_ota_pill = nullptr;       /* header UPDATE/REBOOTING pill */
+static lv_obj_t *s_ota_view = nullptr;      /* full-screen "Updating Firmware" view */
+static lv_obj_t *s_ota_title_lbl = nullptr;  /* view title (Updating Firmware / Rebooting) */
+static lv_obj_t *s_ota_prog_lbl = nullptr;   /* view percent label */
+static lv_obj_t *s_ota_reconn_lbl = nullptr; /* view Reconnecting... line (link down mid-transfer) */
+static lv_obj_t *s_fw_lbl = nullptr;         /* tiny firmware-identity label, bottom-right */
 
 /* ---- coalesced update buffers ---------------------------------------
  * Full-refresh RGB mode: EVERY invalidation costs a full 800x480 PSRAM
@@ -247,7 +252,7 @@ static struct {
 static bool s_pend_chart_pending;
 static float s_pend_chart[96];        /* -1.0f = no bar */
 static struct { bool pending; bool up; } s_pend_link;
-static struct { bool pending; int state; } s_pend_ota;
+static struct { bool pending; int state; uint8_t pct; char fw[40]; } s_pend_ota;
 
 /* history series (30 days / 26 Mon-Sun weeks, -1.0f = not recorded).
  * Doubles as the applied state: apply_history() reads them directly, so
@@ -509,19 +514,6 @@ static void build_header(lv_obj_t *scr)
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
-
-    /* --- OTA transfer pill (spec-ota "Board UI"): shown while chunks
-     * flow, text flips to the reboot notice just before the restart.
-     * Additive to the header budget: it lives in the free span right of
-     * the HISTORY tab (tab 1 ends at x=434). Its right edge (~x 530)
-     * WOULD overlap the NETWORK LOST pill's left edge (~x 500) in the
-     * one state both are true — a mid-transfer socket drop — so the
-     * coalesce timer applies link-down dominance: while NETWORK LOST
-     * is visible, this pill is suppressed (see coalesce_timer_cb). --- */
-    s_ota_pill = make_pill(header, "UPDATE", solar_amber(), opa_tint_14,
-                           true, amber_tint(), FONT_SMALL);
-    lv_obj_align(s_ota_pill, LV_ALIGN_LEFT_MID, 452, 0);
-    lv_obj_add_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
 
     /* --- network-lost alert pill: shown whenever the push link is down,
      * left of the (decorative) signal bars; hidden once LINKED --- */
@@ -1193,33 +1185,49 @@ static void coalesce_timer_cb(lv_timer_t *)
                 lv_obj_clear_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
         }
         s_pend_link.pending = false;
-        /* link-down wins over the OTA pill (see the OTA block below):
-        * re-apply the OTA pill under the new link state so a transfer
-        * that is still active reappears the moment the link does */
+        /* a link transition changes what the update view must show
+         * (its Reconnecting... line): re-apply the view under the new
+         * link state so a transfer that is still active updates in the
+         * same frame (the view block runs after this one) */
         s_pend_ota.pending = true;
     }
     if (s_pend_ota.pending) {
-        if (s_ota_pill) {
-            /* Link-down dominance: the OTA pill ("UPDATE", right edge
-             * ~x 530) would overlap the NETWORK LOST pill's left edge
-             * (~x 500) in the one state both are true — a mid-transfer
-             * socket drop. The outage is the more urgent signal: while
-             * NETWORK LOST is visible the OTA pill is suppressed, and
-             * the buffered transfer state re-applies when the link
-             * comes back (forced above on every link transition). */
-            int state = s_pend_ota.state;
-            if (s_link_pill != nullptr &&
-                !lv_obj_has_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN))
-                state = DASH_OTA_HIDDEN;
-            if (state == DASH_OTA_HIDDEN) {
-                lv_obj_add_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
+        if (s_ota_view) {
+            if (s_pend_ota.state == DASH_OTA_VIEW_OFF) {
+                lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
             } else {
-                /* pill text is the state: UPDATE while a transfer is
-                 * active, REBOOTING as the pre-restart notice */
-                lv_label_set_text(lv_obj_get_child(s_ota_pill, 0),
-                                  state == DASH_OTA_REBOOTING
-                                      ? "REBOOTING" : "UPDATE");
-                lv_obj_clear_flag(s_ota_pill, LV_OBJ_FLAG_HIDDEN);
+                /* REBOOT swaps the title and drops the percent line (the
+                 * image is verified; the restart is the only step left) */
+                if (s_pend_ota.state == DASH_OTA_VIEW_REBOOT) {
+                    lv_label_set_text(s_ota_title_lbl, "Rebooting");
+                    lv_obj_add_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    /* "Updating Firmware: <fw>" — the incoming release
+                     * identity so the operator can read what is arriving
+                     * (plain title when none was recorded) */
+                    if (s_pend_ota.fw[0] != '\0')
+                        lv_label_set_text_fmt(s_ota_title_lbl,
+                                              "Updating Firmware: %s",
+                                              s_pend_ota.fw);
+                    else
+                        lv_label_set_text(s_ota_title_lbl, "Updating Firmware");
+                    lv_obj_clear_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
+                    char pct[8];
+                    snprintf(pct, sizeof(pct), "%u%%", (unsigned)s_pend_ota.pct);
+                    lv_label_set_text(s_ota_prog_lbl, pct);
+                    /* Reconnecting... iff the link is down mid-transfer:
+                     * the pill block above already applied this frame's
+                     * link state, so its live flag is current. The
+                     * transfer survives in RAM and resumes from the
+                     * reported offset when the socket relinks. */
+                    if (s_link_pill != nullptr &&
+                        !lv_obj_has_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN))
+                        lv_obj_clear_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
+                    else
+                        lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
+                }
+                lv_obj_clear_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
             }
         }
         s_pend_ota.pending = false;
@@ -1260,6 +1268,42 @@ void dashboard_ui_init(void)
     build_history_summary_cards(panel_history);
     build_history_chart_card(panel_history);
 
+    /* tiny firmware-identity label (spec-ota "Firmware identity on
+     * screen"): the embedded build string, bottom-right, faintest
+     * small font — set once at init (a build constant), zero refresh
+     * cost. Created BEFORE the update view so the view covers it
+     * during a transfer; it reappears on the new image's boot. */
+    s_fw_lbl = make_label(scr, FW_VERSION_IDENT, FONT_SMALL, text_faint(), 0, 0);
+    lv_obj_align(s_fw_lbl, LV_ALIGN_BOTTOM_RIGHT, -8, -4);
+
+    /* --- full-screen "Updating Firmware" view (spec-ota "Board UI",
+     * amended 2026-11-28): while a transfer is in progress the
+     * dashboard yields to this view — static content, no per-second
+     * invalidations — so the panel is never fighting the transfer for
+     * the render path (the live-run showed artifacts when per-second
+     * LVGL redraws competed with radio + flash-write bursts). Opaque
+     * cover over everything; title / percent / Reconnecting labels,
+     * applied only by the 1 Hz coalesce timer. --- */
+    s_ota_view = lv_obj_create(scr);
+    lv_obj_set_size(s_ota_view, 800, 480);
+    lv_obj_set_pos(s_ota_view, 0, 0);
+    lv_obj_set_style_bg_color(s_ota_view, background(), 0);
+    lv_obj_set_style_bg_opa(s_ota_view, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ota_view, 0, 0);
+    lv_obj_set_style_pad_all(s_ota_view, 0, 0);
+    lv_obj_clear_flag(s_ota_view, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    s_ota_title_lbl = make_label(s_ota_view, "Updating Firmware",
+                                 FONT_TITLE, text(), 0, 0);
+    lv_obj_align(s_ota_title_lbl, LV_ALIGN_CENTER, 0, -50);
+    s_ota_prog_lbl = make_label(s_ota_view, "0%", FONT_HERO,
+                                solar_amber(), 0, 0);
+    lv_obj_align(s_ota_prog_lbl, LV_ALIGN_CENTER, 0, 30);
+    s_ota_reconn_lbl = make_label(s_ota_view, "Reconnecting...",
+                                  FONT_BODY, color_alert(), 0, 0);
+    lv_obj_align(s_ota_reconn_lbl, LV_ALIGN_CENTER, 0, 110);
+    lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
+
     select_tab(0);
     lv_timer_create(coalesce_timer_cb, 1000, NULL);
 }
@@ -1290,15 +1334,26 @@ void dashboard_ui_set_link(bool up)
     s_pend_link.up = up;
 }
 
-/* OTA pill hook (push_client + the reboot adapter): buffers the pill
- * state (DASH_OTA_*). Edge-driven — callers only report transitions,
- * never per-chunk — and applied by the 1 Hz coalesce timer like every
- * other header change. Must be called with the LVGL adapter lock held
- * (same contract as dashboard_ui_set_link). */
-void dashboard_ui_set_ota(int state)
+/* OTA update-view hook (push_client + the reboot adapter): buffers the
+ * view state (DASH_OTA_VIEW_*), percent, and the incoming release
+ * identity. Edge-driven from the tick (transfer edges + percent
+ * changes, never per-chunk — the wiring layer samples
+ * ota_receiver_progress on its tick) and applied by the 1 Hz
+ * coalesce timer like every other change. Must be called with the LVGL
+ * adapter lock held (same contract as dashboard_ui_set_link). */
+void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw)
 {
     s_pend_ota.pending = true;
     s_pend_ota.state = state;
+    s_pend_ota.pct = pct;
+    /* identities are "<tag>-g<sha7>"; the cap is defensive only — a
+     * longer identity truncates, it can never overflow the buffer */
+    if (fw != nullptr) {
+        strncpy(s_pend_ota.fw, fw, sizeof(s_pend_ota.fw) - 1);
+        s_pend_ota.fw[sizeof(s_pend_ota.fw) - 1] = '\0';
+    } else {
+        s_pend_ota.fw[0] = '\0';
+    }
 }
 
 /* Public setter: buffers only — applied by the 1 Hz coalesce timer, so
