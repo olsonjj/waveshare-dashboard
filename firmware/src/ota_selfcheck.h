@@ -2,16 +2,20 @@
  * ota_selfcheck.h — pure pending-verify self-validation decision.
  *
  * The rollback safety story (specs/spec-ota.md "Self-validation
- * policy"): a newly OTA-booted image starts in the bootloader's
- * ESP_OTA_IMG_PENDING_VERIFY state. It may prove itself — and only
- * then call esp_ota_mark_app_valid_cancel_rollback() — once the push
- * socket is linked AND a sustained clean stream has been received, on
- * the order of a minute. An image that never gets there is rolled back
- * by the APP-LEVEL machinery (ticket 08: the prebuilt stack's own
- * bootloader rollback was proved inert — installs land VALID — so the
- * board marks a never-validating image INVALID itself, via the give-up
- * window below and the boot-attempt counter in ota_otadata.h, and the
- * plain bootloader falls back to the previous slot): a bad or
+ * policy"): a newly OTA-installed image booted with the pending label
+ * marker armed on its otadata entry (ticket 09: the image STATE stays
+ * VALID — the only state the loader boots — the marker is the pending
+ * bit). An image validates itself purely app-side — clear the marker
+ * — once the push socket is linked AND a sustained clean stream has
+ * been received, on the order of a minute. An image that never gets
+ * there is rolled back by the APP-LEVEL machinery (the prebuilt
+ * stack's own bootloader rollback was proved inert — installs land
+ * VALID — and the loader empirically rejects PENDING entries; so the
+ * board makes a never-validating image unbootable itself, via the
+ * give-up window below and the boot-attempt counter in
+ * ota_otadata.h — both corrupt the entry's CRC, the loader's
+ * empirically-proven rejection gate — and the previous slot boots,
+ * with IDF's adopt-write healing the otadata): a bad or
  * interrupted update can never brick the board.
  *
  * Pure on purpose (the receiver's purity pattern): the board glue in
@@ -37,7 +41,7 @@
  * "clean" right now and the clock must not commit the image. */
 #define OTA_SELFCHECK_FRESH_MS 15UL * 1000UL
 
-/* Bounded give-up (ticket 08): how long a PENDING_VERIFY image may run
+/* Bounded give-up (ticket 08): how long a pending (marker-carrying) image may run
  * without validating before the board marks it INVALID and reboots to
  * the previous slot. The healthy path finishes in well under 90 s
  * (boot + Wi-Fi + the 60 s sustained window), so 10 minutes only ever
@@ -54,7 +58,7 @@
 #define OTA_SELFCHECK_GIVEUP_MS 10UL * 60UL * 1000UL
 
 /**
- * Whether a PENDING_VERIFY image has exhausted the give-up window and
+ * Whether a pending (marker-carrying) image has exhausted the give-up window and
  * should be marked invalid + rebooted now. first_pump_ms is the
  * millis() captured at the pump's first tick (0 = the pump has not run
  * yet, in which case the window has trivially not elapsed); the unsigned
@@ -63,7 +67,7 @@
 bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms);
 
 /**
- * Whether a pending-verify image has proven itself and should call
+ * Whether a pending image has proven itself and should clear the marker
  * esp_ota_mark_app_valid_cancel_rollback() now.
  *
  * Inputs (all millis()-domain, unsigned so the subtraction is

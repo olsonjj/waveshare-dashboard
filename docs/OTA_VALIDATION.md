@@ -30,21 +30,24 @@ the real radio under pacing, and the real panel under a live transfer.
   code paths, which stay absent); it is a byte in a partition the
   update lifecycle must read and write anyway. Everything else OTA
   remains RAM-only.
-- The **rollback is app-driven** (ticket 08, amended 2026-11-29): the
-  install's commit tail flips the fresh otadata entry to PENDING_VERIFY
-  (the prebuilt stack writes it VALID — proved live by the step-3
-  drill, which is why this run previously passed its install checks
-  while a broken image re-booted forever). A pending image marks
-  itself VALID only after linking plus a sustained clean stream;
-  failure marks the entry INVALID, and the plain bootloader — which
-  skips INVALID entries when picking the highest-sequence bootable
-  one — falls back to the previous slot.
-- The commit-tail patch has **two power-loss windows, both fail-safe**:
+- The **rollback is app-driven, label-marker design** (ticket 09,
+  superseding ticket 08's PENDING-arming — the loader empirically
+  rejects PENDING_VERIFY entries, see the boot evidence table in the
+  spec): the entry stays loader-bootable (VALID, the core's own
+  install semantics — proved live by the step-3 drill), the pending
+  marker + boot counter live in the label bytes, a pending image
+  commits itself by clearing the marker after linking plus a
+  sustained clean stream, and a hung/failed image is made unbootable
+  by corrupting its entry CRC at the attempt threshold (2 boots) or
+  the 10-minute give-up — the previous slot boots, and ESP-IDF's
+  adopt-write rebuilds the otadata automatically (self-healing
+  rollbacks). The commit-tail marker write has **two power-loss
+  windows, both fail-safe**:
   (a) power dies between `Update.end(true)` and the otadata patch — the
   entry stays VALID and that one install silently reverts to pre-fix
   semantics (it boots fine, just with no rollback safety; the
-  `[ota] install armed as PENDING_VERIFY` line is what distinguishes
-  the armed case); (b) power dies mid-rewrite of the otadata entry —
+  `[ota] install armed as pending-verify (label marker)` line is what
+  distinguishes the armed case); (b) power dies mid-rewrite of the otadata entry —
   the partial/erased entry fails its CRC and the previous slot boots.
   The invariant in every case: the board lands on either the new
   image with pre-fix semantics or the previous image — never a brick.
@@ -162,14 +165,15 @@ re-fetches — or logs the fetch failure and serves **no** OTA.
 6. The board comes back up on `v1.2.3-g<sha7>`: its new hello reports
    it, and the server logs `[ota] board is current on v1.2.3-g<sha7>` —
    **no second offer**. The commit log shows `[ota] install armed as
-   PENDING_VERIFY — the next boot must self-validate or it rolls back`
-   (ticket 08 — the line that makes this check real; before it, the
+   pending-verify (label marker) — the next boot must self-validate or
+   it rolls back` (ticket 09 — the line that makes this check real; before it, the
    prebuilt stack's install wrote state VALID at install time, and
-   `[ota] booted in PENDING_VERIFY` never once printed on hardware).
-   The boot log then shows `[ota] booted in PENDING_VERIFY — …`,
+   `[ota] booted in pending-verify` never once printed on hardware).
+   The boot log then shows `[ota] booted in pending-verify (label marker) — …`,
    `[ota] pending-verify boot 1 of 2 — validates after link +
    sustained stream, or rolls back`, and about a minute later
-   `[ota] image self-validated — marked valid (rollback cancelled)`.
+   `[ota] image self-validated — pending marker cleared (committing
+   the update)`.
    (The reboot runs on the next ~100 ms tick after the `done` status
    line has gone out — plus the 3 s `REBOOTING` notice — so the server
    learns the update finished and can arm the identity-mismatch
@@ -219,26 +223,26 @@ image on every reset).
    (its running image is still valid, so it just links and reports its
    current build) — the server offers `brokenx` and the board takes it
    and reboots, exactly as in step 2. The board's commit log ends with
-   `[ota] install armed as PENDING_VERIFY — the next boot must
-   self-validate or it rolls back`.
+   `[ota] install armed as pending-verify (label marker) — the next
+   boot must self-validate or it rolls back`.
 
 3. **First boot of the poison image — expected observations:** the
    serial console shows the boot log through `[ota] booted in
-   PENDING_VERIFY — …` and `[ota] pending-verify boot 1 of 2 —
-   validates after link + sustained stream, or rolls back`, then the
-   scratch hang loop starts and NOTHING follows — no Wi-Fi, no hello,
-   no self-validation. The screen stays dark. The server sees silence.
-   (These two `[ota]` lines are the drill's proof that the fix armed:
-   before ticket 08, this boot printed neither — the entry arrived
-   VALID and the counter did not exist.)
+   pending-verify (label marker) — …` and `[ota] pending-verify boot 1
+   of 2 — validates after link + sustained stream, or rolls back`,
+   then the scratch hang loop starts and NOTHING follows — no Wi-Fi,
+   no hello, no self-validation. The screen stays dark. The server
+   sees silence. (These two `[ota]` lines are the drill's proof that
+   the fix armed: the first-boot code paths before ticket 08 printed
+   neither — the entry arrived VALID with no label marker.)
 
 4. Power-cycle the board once (or wait for ticket 07's watchdog,
    which reaches the same place). **Second boot of the poison image —
    expected observations:** the console shows `[ota] booted in
-   PENDING_VERIFY — …` and then immediately
+   pending-verify (label marker) — …` and then immediately
 
-   `[ota] 2 pending-verify boots without validation — marking
-   INVALID, rebooting to the previous slot`
+   `[ota] 2 pending boots without validation — corrupting the entry
+   CRC, rebooting to the previous slot`
 
    and the board restarts. **The acceptance proof:** the NEXT boot is
    the PREVIOUS build — its `[fw]` identity is the old one, the
@@ -268,14 +272,14 @@ image on every reset).
   `firmware/src/ota_selfcheck.cpp` `return false;` (image links,
   dashboard runs, nothing ever validates). Expected: ~10 min after
   boot (`OTA_SELFCHECK_GIVEUP_MS`) the board logs `[ota] image never
-  validated in the window — marking INVALID, rebooting to the
+  validated in the window — corrupting the entry CRC, rebooting to the
   previous slot` and reboots to the previous slot BY ITSELF — no
   power-cycle, no watchdog, no USB.
 - **Owner power-cycle inside a healthy window (the safe-bias
   trade-off, spec):** during step 2's ~60 s validation window of a GOOD
   image, power-cycle the board. Expected: the second boot reaches the
-  counter check, prints `[ota] 2 pending-verify boots without
-  validation — marking INVALID, rebooting to the previous slot`, and
+  counter check, prints `[ota] 2 pending boots without validation —
+  corrupting the entry CRC, rebooting to the previous slot`, and
   rolls the possibly-good image back — one reset before validation is
   already enough. This is deliberate (the ticket's safe bias): it is
   better to re-run a possibly-good update than to keep booting a
@@ -556,11 +560,11 @@ pacing values from step 7 (or the defaults — in which case keep
 3. **Expected, after the reboot:** the board's hello reports
    `v1.2.3-g<sha7>` and the server logs `[ota] board is current on
    v1.2.3-g<sha7>` (no second offer); the board console shows
-   `[fw] v1.2.3-g<sha7>`, `[ota] booted in PENDING_VERIFY`,
+   `[fw] v1.2.3-g<sha7>`, `[ota] booted in pending-verify (label marker)`,
    `[ota] pending-verify boot 1 of 2 — validates after link +
    sustained stream, or rolls back`, and about a
-   minute later `[ota] image self-validated — marked valid (rollback
-   cancelled)`.
+   minute later `[ota] image self-validated — pending marker cleared
+   (committing the update)`.
 4. The pass is the whole chain with hands off: after the
    `git push origin <tag>`, the only physical events are the board
    updating, rebooting, and carrying on.

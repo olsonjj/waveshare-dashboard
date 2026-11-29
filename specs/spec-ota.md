@@ -86,30 +86,48 @@ hello line on the socket it already holds.
   provides `otadata` plus two 6.25 MB OTA app slots — no partition change, no
   erase-flash, and boards running the current push firmware can receive their
   first OTA update immediately.
-- **Rollback: app-driven on the prebuilt stack (ticket 08, replacing the
-  2026-11-28 assumption).** The 2026-11-29 rollback drill proved the
-  prebuilt Arduino stack's OTA installs write the otadata entry's
-  state as **VALID at install time** — its sdkconfig header claims
-  CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, but the shipped prebuilt
-  bootloader/libs never ran the pending-verify → self-check →
-  bootloader-rollback chain (a deliberately un-bootable image re-booted
-  on every reset; both otadata entries read state VALID). The app
-  therefore drives the lifecycle itself: the commit tail flips the
-  fresh otadata entry to PENDING_VERIFY (a pure-module flash patch over
-  the reverse-engineered entry layout — seq, unused label region,
-  state, a CRC over the seq bytes only — pinned by native tests against
-  the live-captured otadata), the running image marks itself VALID only
-  after the self-check, and failure marks the entry INVALID — which is
-  the one thing the plain bootloader does honor: its slot selection
-  skips INVALID/ABORTED entries and picks the highest-sequence
-  bootable one, so the previous slot boots. The arming write's
-  power-loss windows are fail-safe by the same mechanism: power
-  between `Update.end(true)` and the patch leaves the entry VALID
-  (that one install reverts to pre-fix semantics — it boots, just
-  without rollback safety), and power mid-rewrite leaves a
-  partial/erased entry whose CRC fails, so the previous slot boots —
-  either way the board lands on the new image or the previous one,
-  never a brick. No bootloader rebuild; no ESP-IDF migration.
+- **Rollback: app-driven on the prebuilt stack, LABEL-MARKER design
+  (ticket 09, superseding ticket 08's PENDING-arming).** History, in
+  three dated acts: the 2026-11-28 spec assumed the prebuilt
+  bootloader's rollback worked; the 2026-11-29 drill proved it never
+  ran (installs write state VALID; an un-bootable image re-booted on
+  every reset); ticket 08's fix armed the fresh otadata entry as
+  PENDING_VERIFY — and the drill re-run proved THAT design wrong too:
+  the same-day controlled loader experiments (esptool-written otadata,
+  boot log as oracle) settled the bootloader's actual gate. The
+  empirical fact table (E1/E2a/E2b/E2c):
+
+  | otadata entry | boots? | evidence |
+  |---|---|---|
+  | seq/VALID | yes | E1 (seq1), E2a (seq2 — mapped slot booted) |
+  | seq/PENDING_VERIFY | **NO** | E2b — well-formed entry rejected, fallback |
+  | seq/VALID + corrupted CRC | **NO** | E2c — the CRC gate is real and enforced |
+  | seq/INVALID or ABORTED | no | drill debris + the disassembly agreement |
+  | seq/UNDEFINED (0xffffffff) | yes | first drill's debris booted stably |
+
+  Ticket 09 therefore keeps the entry in the ONE state the loader
+  provably boots (VALID — the core's own install semantics), and moves
+  the entire validation lifecycle into the label region the loader
+  never reads: label[0] = a **pending marker** (0xA5)
+  "installed but not yet self-validated", label[1] = the boot-attempt
+  count (0xff − n encoding). The self-check policy is unchanged (link
+  + sustained clean stream → clear the marker = committed); a failed
+  or hung image is made unbootable by **deliberately corrupting the
+  entry's stored CRC at the attempt threshold (2 boots) or the 10-min
+  give-up** — the empirically-confirmed rejection gate — and rebooting;
+  the previous slot boots. **Self-healing otadata:** a fallback boot
+  with an unusable otadata triggers ESP-IDF's adopt-write — a fresh
+  seq1/VALID entry for the partition that just booted (observed end
+  to end: pristine otadata → boot → seq1/VALID). After every rollback
+  the otadata is rebuilt automatically; no cleanup logic exists or is
+  needed. Power-loss windows of the label write are fail-safe by the
+  same arithmetic: the entry either carries the marker (rollback
+  machinery armed), or doesn't (that install has pre-fix semantics —
+  it boots, just without rollback safety — loud in the log). The
+  entry layout (seq, label region, state, seq-CRC) and the CRC formula
+  stay as pinned by the native tests against the live otadata capture;
+  the version pin (core + package path) is unchanged. No bootloader
+  rebuild; no ESP-IDF migration.
 - **Who fetches what:** CI (GitHub Actions) builds on tag and attaches the
   binary to the GitHub Release. The server fetches/verifies/caches it. The
   board only ever sees its own push socket. The board pulling from GitHub

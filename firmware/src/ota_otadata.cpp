@@ -48,9 +48,15 @@ bool ota_otadata_entry_valid(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
     const uint32_t seq = rd32(entry + OTA_OTADATA_SEQ_OFF);
     if (seq == 0 || seq == 0xFFFFFFFFu) return false;   /* empty/erased */
     const uint32_t state = rd32(entry + OTA_OTADATA_STATE_OFF);
-    if (state == OTA_OTADATA_IMG_INVALID ||
+    /* the loader's gate as SETTLED BY EXPERIMENT (E2a/E2b/E2c): VALID
+     * boots, PENDING_VERIFY is rejected (ticket 08's fatal assumption),
+     * INVALID/ABORTED rejected (drill debris + disassembly agreement).
+     * Our validity check mirrors it exactly so "the entry we consider
+     * active" is always the entry the loader will actually boot. */
+    if (state == OTA_OTADATA_IMG_PENDING_VERIFY ||
+        state == OTA_OTADATA_IMG_INVALID ||
         state == OTA_OTADATA_IMG_ABORTED) {
-        return false;   /* the plain bootloader skips these (the fallback) */
+        return false;
     }
     return rd32(entry + OTA_OTADATA_CRC_OFF) ==
            ota_otadata_entry_crc(entry);
@@ -75,15 +81,9 @@ uint32_t ota_otadata_stored_crc(
 uint8_t ota_otadata_boot_attempts(
     const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    /* erased label byte (0xff) == zero attempts; every attempt decrements
-     * toward zero — see ota_otadata.h's counter rationale */
-    return (uint8_t)(0xffu - entry[OTA_OTADATA_BOOT_COUNT_OFF]);
-}
-
-void ota_otadata_set_boot_attempts(
-    uint8_t entry[OTA_OTADATA_ENTRY_SIZE], uint8_t attempts)
-{
-    entry[OTA_OTADATA_BOOT_COUNT_OFF] = (uint8_t)(0xffu - attempts);
+    /* erased attempts byte (0xff) == zero attempts; every attempt decrements
+     * toward zero — see ota_otadata.h's label-region rationale */
+    return (uint8_t)(0xffu - entry[OTA_OTADATA_ATTEMPTS_OFF]);
 }
 
 /* Whether seq a is strictly newer than seq b by THIS module's
@@ -112,10 +112,50 @@ int ota_otadata_active_index(
     return best;
 }
 
+/* ---- pending-verify marker + attempts (label region) ---- */
+
+bool ota_otadata_pending(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
+{
+    return entry[OTA_OTADATA_BOOT_COUNT_OFF] == OTA_OTADATA_PENDING_MARKER;
+}
+
+void ota_otadata_arm_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
+                             uint8_t attempts)
+{
+    entry[OTA_OTADATA_BOOT_COUNT_OFF] = OTA_OTADATA_PENDING_MARKER;
+    entry[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
+    /* state deliberately untouched (ticket 09: the loader boots VALID
+     * and rejects PENDING — the marker, not the state, is our pending
+     * bit); the crc spans only the seq so a recompute keeps the entry
+     * canonical (unchanged value — pinned by test) */
+    wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
+}
+
+void ota_otadata_clear_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
+{
+    /* back to indistinguishable-from-core: 0xff marker + 0xff attempts
+     * (writing 0xff to these flash bytes is a true no-op pattern) */
+    entry[OTA_OTADATA_BOOT_COUNT_OFF] = 0xff;
+    entry[OTA_OTADATA_ATTEMPTS_OFF] = 0xff;
+    wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
+}
+
+void ota_otadata_corrupt_crc(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
+{
+    /* the ONLY empirically-proven invalidation on this stack (loader
+     * experiment E2c): a mismatching crc field makes the loader reject
+     * the entry — no state value is touched. The IDF adopt-write then
+     * rebuilds otadata on the fallback boot (self-heal). */
+    wr32(entry + OTA_OTADATA_CRC_OFF,
+         ota_otadata_stored_crc(entry) ^ 0x55AA55AAu);
+}
+
 void ota_otadata_patch(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
                       uint32_t state, uint8_t attempts)
 {
+    /* legacy: pending-VERIFY states are disproved-on-hardware; kept
+     * for the fixture round-trip test only */
     wr32(entry + OTA_OTADATA_STATE_OFF, state);
-    ota_otadata_set_boot_attempts(entry, attempts);
+    entry[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
     wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
 }

@@ -79,31 +79,67 @@
 #define OTA_OTADATA_STATE_OFF 0x18
 #define OTA_OTADATA_CRC_OFF 0x1c
 
-/* Boot-attempt counter: the FIRST byte of the otherwise-unused label
- * region. This is raw flash content in the otadata partition, NOT an NVS
- * entry (the repo's no-NVS invariant is untouched — NVS means the
- * `nvs` partition and its API; a byte in a partition we must read/write
- * anyway carries no library, no namespace, no wear-leveling dependency).
+/* Boot counter + pending marker: the otherwise-unused label region
+ * (20 bytes, 0x04..0x18; all 0xff in every core-written entry — the
+ * mark-valid/invalid rewrites and installs never touch it). Raw flash
+ * content in the otadata partition, NOT an NVS entry (the repo's
+ * no-NVS invariant is untouched — NVS means the `nvs` partition and
+ * its API; this is a byte in a partition the rollback machinery must
+ * read/write anyway).
+ *
+ * WHY A LABEL MARKER AND NOT IMAGE STATE (ticket 09; loader behavior
+ * settled by controlled esptool experiments 2026-11-29): this plain
+ * bootloader boots an entry whose state is VALID or UNDEFINED and
+ * REJECTS state PENDING_VERIFY (E2b: a well-formed seq2/PENDING entry
+ * never booted). Ticket 08 armed installs as PENDING_VERIFY, so no
+ * update could ever boot — the board fell back to the previous slot
+ * every time. The entry therefore STAYS VALID (what the core writes
+ * and what the loader provably boots); the pending-verify marker,
+ * boot-attempt count, and invalidation all live where the loader does
+ * NOT make decisions:
+ *
+ *   label[0]: OTA_OTADATA_PENDING_MARKER (0xA5) = the entry belongs to
+ *             an install that has not yet self-validated; 0xff = none.
+ *   label[1]: boot attempts of a marker-carrying entry, encoded
+ *             0xff - attempts (an erased byte = 0 attempts; every
+ *             increment is a plain decrement of the byte).
+ *
+ * Invalidation (mark-unbootable) does NOT use image state either:
+ * the active entry's stored CRC is deliberately corrupted, which the
+ * loader rejects on the CRC gate alone (E2c: VALID + corrupted-crc
+ * never booted). The IDF adopt-write then rebuilds a fresh seq1/VALID
+ * entry for whichever partition the fallback boot lands on
+ * (observed end-to-end) — the otadata self-heals after every
+ * rollback; no cleanup logic exists or is needed.
+ *
  * It survives every kind of reset (unlike RTC memory, which a power
- * cycle clears) — exactly what a boot-count rollback policy needs. The
- * core's own otadata writes never touch an active entry's label region
- * (verified in libapp_update.a: installs erase+write a fresh sector, and
- * the mark-valid/invalid rewrite copies the full 32-byte entry it read,
- * counter byte included). */
-#define OTA_OTADATA_BOOT_COUNT_OFF 0x04
+ * cycle clears) — exactly what a boot-count rollback policy needs. */
+#define OTA_OTADATA_BOOT_COUNT_OFF 0x04    /* label[0]: marker (see above) */
+#define OTA_OTADATA_ATTEMPTS_OFF 0x05      /* label[1]: 0xff - attempts */
 
 /* Image states — plain values mirroring esp_ota_img_states_t (this
  * header is pure: no ESP-IDF include; the values are pinned by tests
- * against the live capture, which carries state 2 = VALID). */
+ * against the live capture, which carries state 2 = VALID). NOTE
+ * (ticket 09, loader-experiment evidence): the codebase no longer
+ * WRITES any of these — installs keep the core-written VALID state
+ * (the only state the loader provably boots), the pending-verify
+ * marker lives in the label region, and invalidation is CRC
+ * corruption. They remain for parsing/defense only. */
 #define OTA_OTADATA_IMG_PENDING_VERIFY 1
 #define OTA_OTADATA_IMG_VALID 2
 #define OTA_OTADATA_IMG_INVALID 3
 
-/* The bootloader skips entries whose state is INVALID or ABORTED (4):
- * its ota_select_valid is !(seq==0xFFFFFFFF || state in {3,4}) &&
- * crc(seq) matches — disassembled from the installed bootloader. Our
- * validity check mirrors it exactly so "the entry we consider active"
- * is always the entry the bootloader will actually boot. */
+/* The bootloader's selection gate, as SETTLED BY LOADER EXPERIMENTS
+ * (controlled esptool-written entries, 2026-11-29; the earlier
+ * disassembly reading that NEW/PENDING/VALID all boot is WRONG on this
+ * stack): an entry is selectable iff seq != 0/0xFFFFFFFF, state NOT
+ * PENDING_VERIFY / INVALID / ABORTED, and the crc field matches the
+ * seq CRC. Our validity check mirrors it exactly so "the entry we
+ * consider active" is always the entry the loader will actually boot.
+ * (State UNDEFINED/0xffffffff empirically boots too — the first
+ * drill's debris did — but writing an UNDEFINED state would be
+ * carrying an accident forward; nothing here ever writes state
+ * values; installs keep the core's VALID.) */
 #define OTA_OTADATA_IMG_ABORTED 4
 
 /* Sentinel for "no active entry" from ota_otadata_active_index(). */
@@ -151,12 +187,39 @@ uint32_t ota_otadata_state(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
  * bootloader to accept the entry. */
 uint32_t ota_otadata_stored_crc(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
 
-/* Boot-attempt count stored in the entry's counter byte: an erased byte
- * (0xff) reads as zero attempts, so a freshly written entry needs no
- * init pass and every increment is a plain decrement of the byte. */
+/* ---- pending-verify marker + attempts (label region; see above) ---- */
+
+/* The marker byte the core never writes (core-written entries carry
+ * all-0xff labels — the live capture and every install since). */
+#define OTA_OTADATA_PENDING_MARKER 0xA5
+
+/* Whether this entry carries the "installed but not yet self-
+ * validated" marker. */
+bool ota_otadata_pending(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
+
+/* Boot attempts of a marker-carrying entry (label[1], 0xff - n);
+ * erased byte reads as zero. Meaningless when !pending(). */
 uint8_t ota_otadata_boot_attempts(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
-void ota_otadata_set_boot_attempts(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
-                                   uint8_t attempts);
+
+/* RAM patch: set the marker + attempts, LEAVE THE STATE ALONE, and
+ * recompute the crc field (canonical entry; the CRC spans only the
+ * seq so the recomputed value equals the stored one — pinned).
+ * attempts = 0 writes marker + erased attempts byte. */
+void ota_otadata_arm_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
+                             uint8_t attempts);
+
+/* RAM patch: erase the marker + attempts (label bytes back to 0xff —
+ * indistinguishable from a core-written entry), state untouched.
+ * This is "mark valid as far as our machinery can see"; the image
+ * state was already VALID from install. */
+void ota_otadata_clear_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
+
+/* RAM patch: deliberately corrupt the stored crc field. The loader's
+ * CRC gate then rejects the entry (empirical E2c); the IDF adopt-
+ * write rebuilds otadata on the fallback boot (self-heal). This is
+ * mark-unbootable for a hung/failed update — the ONLY empirically
+ * proven invalidation on this stack. */
+void ota_otadata_corrupt_crc(uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
 
 /* ---- the decisions the board glue is thin over ---- */
 
@@ -171,12 +234,10 @@ void ota_otadata_set_boot_attempts(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
 int ota_otadata_active_index(
     const uint8_t entries[][OTA_OTADATA_ENTRY_SIZE], size_t count);
 
-/* Patch an entry in RAM: set state + boot-attempt count and recompute
- * the crc field. Recomputing even though the CRC spans only the seq is
- * deliberate: it keeps the entry canonical against the boot-time bytes
- * and leaves a single place that could ever produce a mismatched crc
- * (the test pins that the recomputed crc equals the live one). The
- * board glue erases the entry's sector and writes the 32 bytes back. */
+/* Patch an entry in RAM: set state + attempts (LEGACY — pending-
+ * arming is disproved-on-hardware, retained only for the fixture
+ * parse tests' round-trips; the rollback machinery uses the label
+ * primitives above) and recompute the crc field. */
 void ota_otadata_patch(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
                       uint32_t state, uint8_t attempts);
 
