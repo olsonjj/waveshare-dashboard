@@ -15,7 +15,9 @@ use solar_push_server::buckets::{self, DayState};
 use solar_push_server::clock::local_parts;
 use solar_push_server::config;
 use solar_push_server::envoy::EnvoyClient;
+use solar_push_server::ota::OtaMode;
 use solar_push_server::push::{now_epoch, serve};
+use solar_push_server::releases;
 use solar_push_server::store;
 
 fn main() {
@@ -60,6 +62,37 @@ fn main() {
             st.last_wh,
             st.history_days_kwh.iter().filter(|k| **k >= 0.0).count()
         );
+    }
+
+    // OTA startup: fetch / verify / cache the configured release and log
+    // it. The decision engine itself is wired into the connection loop in
+    // the next ticket; today this proves the fetch-verify-cache path runs
+    // beside everything else. Any failure only disables OTA for this run
+    // — the 1 s push stream is unaffected either way.
+    if cfg.ota.enabled {
+        let src = releases::ReleaseSource::from_config(&cfg.ota);
+        let dir = releases::cache_dir(&cfg.db_path);
+        match releases::ensure_cached_release(&releases::HttpTransport::new(), &src, &dir) {
+            Ok((rel, outcome)) => {
+                let origin = match outcome {
+                    releases::CacheOutcome::CacheHit => "cache",
+                    releases::CacheOutcome::FetchedFresh => "fetched + cached",
+                };
+                let mode = match cfg.ota.mode {
+                    OtaMode::Auto => "auto",
+                    OtaMode::LogOnly => "log-only",
+                };
+                println!(
+                    "[ota] verified release {} ready (sha256 {}, {} bytes, {origin}, mode {mode})",
+                    rel.fw,
+                    rel.sha256_hex,
+                    rel.bytes.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("[ota] {e} — OTA unavailable this run; push stream continues")
+            }
+        }
     }
 
     // Envoy poller thread

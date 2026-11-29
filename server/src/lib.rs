@@ -10,5 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod contract;
 pub mod envoy;
+pub mod ota;
 pub mod push;
+pub mod releases;
 pub mod store;

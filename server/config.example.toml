@@ -15,3 +15,37 @@ db_path = "data/solar.db"
 # faster polls mostly re-read unchanged values (accepted: keeps the
 # 1 s pushes fed with fresh-enough data).
 poll_interval_s = 60
+
+# OTA firmware updates (specs/spec-ota.md). The server fetches the
+# release binary from GitHub once, verifies its SHA-256, and caches it
+# in data/ota/ beside the SQLite db. A board whose hello reports a
+# build identity different from the release is offered the update as
+# paced base64 chunks on the same push socket. Remove the section (or
+# set enabled = false) to run exactly as before OTA existed.
+[ota]
+enabled = true
+
+# "auto" offers updates to eligible boards; "log-only" logs the
+# available update and declines (the board keeps its firmware).
+mode = "auto"
+
+# GitHub release serving the firmware binary: repo + tag.
+repo = "olsonjj/waveshare-dashboard"
+tag = "v1.2.3"
+
+# Release asset filename (what the CI workflow attaches on tag).
+asset = "firmware.bin"
+
+# Binary bytes per chunk line. 2048 is the maximum: the board's OTA
+# receiver caps chunks at OTA_CHUNK_BINARY_MAX so a chunk line's base64
+# + JSON framing fits its 4096-byte line buffer.
+chunk_size = 2048
+
+# Chunks in flight before the server waits for ota_acks — the radio
+# pacing knob (tune against the ghosting threshold; see spec-ota.md
+# "Testing Decisions").
+ack_window = 4
+
+# Seconds a board-rejected release is not re-offered, so a poison image
+# cannot create an offer/flash/reject loop.
+backoff_s = 3600

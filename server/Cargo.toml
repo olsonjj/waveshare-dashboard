@@ -14,3 +14,5 @@ reqwest = { version = "0.12", features = ["blocking"] }
 toml = "0.8"
 chrono = "0.4"
 chrono-tz = "0.10"
+base64 = "0.22"
+sha2 = "0.10"
