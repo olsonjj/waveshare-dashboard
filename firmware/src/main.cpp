@@ -116,14 +116,6 @@ void setup()
      * commit pass blanks the panel through it (ticket 05). */
     ota_board_set_backlight(board->getBacklight());
     ota_board_init();
-    /* scratch: broken-image rollback drill (docs/OTA_VALIDATION.md step 3).
-     * Hang AFTER ota_board_init (so [fw] + the PENDING_VERIFY line still
-     * print — the serial evidence for the drill) but BEFORE Wi-Fi/LVGL:
-     * the image never links, never renders, never marks itself valid. */
-    Serial.println("[scratch] broken-image drill: hanging setup()");
-    while (true) {
-        delay(1000);
-    }
     push_client_init();
 #else
     Serial.println("[dbg1] data layer disabled (glitch experiment)\n");
