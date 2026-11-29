@@ -28,6 +28,8 @@
 
 #include "esp_lv_adapter_arduino.h"   // esp_lv_adapter_lock/unlock for UI updates
 #include "dashboard_ui.h"
+#include "fw_version.h"              // FW_VERSION_IDENT (generated pre-build)
+#include "ota_receiver.h"            // in-session resume state for hello
 
 /* ---------- constants ---------- */
 
@@ -106,6 +108,26 @@ static void radio_up_and_connect(void)
 }
 
 /* ---------- push line handling ---------- */
+
+/* First-ever board TRANSMIT (spec-ota wire shapes): announce the build
+ * identity immediately on connect so the server can compare exact
+ * strings and decide on an offer. ota_resume appears only while an
+ * in-session transfer is still in flight (RAM-only state in the pure
+ * receiver; today nothing feeds it offers, so this is always absent —
+ * the receiver's socket wiring is a later ticket). Hello-less servers
+ * are unharmed: the current Rust server never reads the socket, and a
+ * silent board still behaves exactly like before. */
+static void send_hello(void)
+{
+    const char* resume_fw = nullptr;
+    uint32_t resume_offset = 0;
+    if (ota_receiver_resume(&resume_fw, &resume_offset)) {
+        sock.printf("{\"v\":1,\"hello\":{\"fw\":\"%s\",\"ota_resume\":{\"fw\":\"%s\",\"offset\":%lu}}}\n",
+                    FW_VERSION_IDENT, resume_fw, (unsigned long)resume_offset);
+    } else {
+        sock.printf("{\"v\":1,\"hello\":{\"fw\":\"%s\"}}\n", FW_VERSION_IDENT);
+    }
+}
 
 /* The push payload is ~900 B; parsing it on the internal heap adds churn
  * to a pool that runs at ~45 KB free, so the JSON document allocates from
@@ -332,6 +354,7 @@ void push_client_tick(void)
             Serial.println("[push] connecting to push server...");
             if (sock.connect(PUSH_SERVER_HOST, PUSH_SERVER_PORT)) {
                 Serial.println("[push] linked — reading 1 s push stream");
+                send_hello();   /* every (re)connect announces the build */
                 line_len = 0;
                 last_line_ms = millis();   /* grace period starts now */
                 enter_state(LINKED);

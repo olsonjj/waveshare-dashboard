@@ -18,6 +18,13 @@ build-release:
 test:
     cd server && cargo test
 
+# Host-side unit tests for the board's pure modules (the native Unity
+# harness, firmware/platformio.ini [env:native] — currently the OTA
+# receiver). Bare `pio test` would target the board env: default_envs
+# governs test too, so pin the native env here.
+test-fw:
+    cd firmware && pio test -e native
+
 # Build the board firmware.
 fw-build:
     cd firmware && pio run
