@@ -27,6 +27,9 @@ enabled = true
 
 # "auto" offers updates to eligible boards; "log-only" logs the
 # available update and declines (the board keeps its firmware).
+# Keep a live config on "log-only" until the pacing evidence is in
+# (docs/OTA_VALIDATION.md, "the pacing experiment"); "auto" is the
+# eventual hands-off posture once it is.
 mode = "auto"
 
 # GitHub release serving the firmware binary: repo + tag.
@@ -42,8 +45,10 @@ asset = "firmware.bin"
 chunk_size = 2048
 
 # Chunks in flight before the server waits for ota_acks — the radio
-# pacing knob (tune against the ghosting threshold; see spec-ota.md
-# "Testing Decisions").
+# pacing knob. 4 is the conservative starting posture; tune against
+# the ghosting threshold (docs/OTA_VALIDATION.md, "the pacing
+# experiment") and record the accepted values here — auto mode is
+# only switched on with that evidence.
 ack_window = 4
 
 # Seconds a board-rejected release is not re-offered, so a poison image

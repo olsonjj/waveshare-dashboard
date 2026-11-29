@@ -1,0 +1,225 @@
+# release.yml — tagged-firmware CI (specs/spec-ota.md "Who fetches what").
+#
+# A tag push builds the board firmware at exactly the tagged commit and
+# attaches it to the GitHub Release as "firmware.bin" — the asset name the
+# server's [ota] config expects (`asset = "firmware.bin"`). The push server
+# (server/src/releases.rs) then fetches the release, verifies the asset's
+# GitHub-published sha256 digest, and composes the release identity
+# "<tag>-g<sha7>" from the release's target_commitish — so the identity
+# this build bakes into the image (firmware/pre_build_version.py, the same
+# FW_VERSION convention as `just ota-seed`) must compose the same way at
+# the same commit. Every identity precondition is asserted BEFORE the
+# release is published, so a run that fails means no release asset at all
+# rather than one the server would refuse.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   FW_WIFI_SSID           board's Wi-Fi network name
+#   FW_WIFI_PASS           board's Wi-Fi password
+#   FW_PUSH_SERVER_HOST    LAN address of the Rust push server
+#   FW_PUSH_SERVER_PORT    optional; falls back to 8421 (config.example.toml)
+# They are copied into the gitignored firmware/include/secrets.h at build
+# time and never echoed into logs (spec-ota "CI secrets caveat": the
+# release binary carries these values — the artifact is only as private
+# as the repo).
+
+name: firmware-release
+
+on:
+  push:
+    tags: ['*'] # any tag; the identity step enforces pre_build_version.py's charset
+
+# Same-tag runs serialize (a re-push/force-moved tag); never cancel —
+# an interrupted run could leave a half-written release behind.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # create the Release and upload its asset; nothing else
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The tagged commit itself (github.ref = refs/tags/<tag> on a tag
+      # push). fetch-depth 1 is enough: the short-sha assertion below is
+      # what pins the 7-char identity, not the object database's size.
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Assert the release identity composes unambiguously
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          # Same validity rule as pre_build_version.py: the identity must
+          # be C- and JSON-safe by construction. A leading '-' would
+          # pass the charset and only die at gh argument parsing — after
+          # the ~20-min build — so reject it up front.
+          if [[ "$tag" == -* ]]; then
+            echo "tag '$tag' starts with '-' — rejected before the build (gh would only reject it later, as an argument)" >&2
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "tag '$tag' is not a valid release tag: pre_build_version.py allows only [A-Za-z0-9._+-]" >&2
+            exit 1
+          fi
+          full="$(git rev-parse HEAD)"
+          short="$(git rev-parse --short=7 HEAD)"
+          # Exact-match design (specs/spec-ota.md): the server composes
+          # "<tag>-g<sha7>" from the release's full commit sha
+          # (server/src/releases.rs); the board embeds this build's short
+          # sha. If git had to extend the short sha past 7 chars the two
+          # could never exact-match, and the server would re-offer the
+          # updated board forever.
+          if [ "${#short}" -ne 7 ] || [ "$short" != "${full:0:7}" ]; then
+            echo "short sha '$short' is not the unambiguous 7-char prefix of '$full' — the embedded identity would never exact-match the server's composed release identity" >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "the checked-out tree is dirty — the identity would carry '-dirty' and never exact-match" >&2
+            exit 1
+          fi
+          echo "release identity: ${tag}-g${short}"
+          echo "tag=$tag" >> "$GITHUB_ENV"
+          echo "ident=${tag}-g${short}" >> "$GITHUB_ENV"
+          echo "full=$full" >> "$GITHUB_ENV"
+
+      - name: Generate firmware/include/secrets.h from repository secrets
+        env:
+          # Empty when a secret is unset — the step fails with the NAME
+          # below, never the value; the generated header is gitignored
+          # (**/secrets.h) and is never printed or attached anywhere.
+          FW_WIFI_SSID: ${{ secrets.FW_WIFI_SSID }}
+          FW_WIFI_PASS: ${{ secrets.FW_WIFI_PASS }}
+          FW_PUSH_SERVER_HOST: ${{ secrets.FW_PUSH_SERVER_HOST }}
+          FW_PUSH_SERVER_PORT: ${{ secrets.FW_PUSH_SERVER_PORT }}
+        run: |
+          set -euo pipefail
+          for name in FW_WIFI_SSID FW_WIFI_PASS FW_PUSH_SERVER_HOST; do
+            if [ -z "${!name}" ]; then
+              echo "repository secret $name is not set — configure it in Settings > Secrets and variables > Actions" >&2
+              exit 1
+            fi
+            # The generated header is a C string literal: quotes or
+            # backslashes would make it malformed (the same by-construction
+            # safety pre_build_version.py applies to the tag).
+            if printf '%s' "${!name}" | LC_ALL=C grep -qE '["\\]'; then
+              echo "repository secret $name contains a quote or backslash — secrets.h could not carry it safely" >&2
+              exit 1
+            fi
+            if printf '%s' "${!name}" | LC_ALL=C grep -q '[^ -~]'; then
+              echo "repository secret $name contains non-ASCII or non-printable characters — secrets.h could not carry it safely" >&2
+              exit 1
+            fi
+          done
+          if ! printf '%s' "$FW_PUSH_SERVER_HOST" | LC_ALL=C grep -qE '^[A-Za-z0-9.-]+$'; then
+            echo "FW_PUSH_SERVER_HOST is not a plausible LAN host name or IP" >&2
+            exit 1
+          fi
+          port="${FW_PUSH_SERVER_PORT:-8421}"
+          if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+            echo "FW_PUSH_SERVER_PORT '$port' is not a valid TCP port" >&2
+            exit 1
+          fi
+          cat > firmware/include/secrets.h <<EOF
+          /**
+           * secrets.h — CI-generated from repository secrets (this file is
+           * gitignored; never committed, never logged). Same shape as
+           * include/secrets_example.h.
+           */
+          #pragma once
+
+          // Wi-Fi (2.4 GHz networks only — the ESP32-S3 doesn't do 5 GHz)
+          #define WIFI_SSID   "$FW_WIFI_SSID"
+          #define WIFI_PASS   "$FW_WIFI_PASS"
+
+          // Rust push server (server/): the board connects and reads one
+          // complete screen-state JSON line per second.
+          #define PUSH_SERVER_HOST "$FW_PUSH_SERVER_HOST"
+          #define PUSH_SERVER_PORT $port
+          EOF
+          chmod 600 firmware/include/secrets.h
+          echo "firmware/include/secrets.h generated (contents not logged)"
+
+      - name: Build the firmware with FW_VERSION set to the tag
+        run: |
+          set -euo pipefail
+          # A venv sidesteps PEP 668 (the runner's system python is
+          # externally managed); the pin keeps the build tool stable.
+          python3 -m venv /tmp/pio-venv
+          /tmp/pio-venv/bin/pip install --quiet platformio==6.2.0
+          cd firmware
+          # Same build path as `just ota-seed`: pre_build_version.py
+          # composes the identity "<tag>-g<sha7>" from FW_VERSION + this
+          # checkout's short sha.
+          FW_VERSION="$tag" /tmp/pio-venv/bin/pio run
+
+      - name: Assert the built image embeds the composed identity
+        run: |
+          set -euo pipefail
+          # pre_build_version.py wrote include/fw_version.h during the
+          # build; it must say exactly what the release identity is, or
+          # the board's next hello will never exact-match.
+          grep -qF "#define FW_VERSION_IDENT \"$ident\"" firmware/include/fw_version.h
+          bin="firmware/.pio/build/waveshare-esp32-s3-lcd7/firmware.bin"
+          test -s "$bin"
+          echo "firmware.bin (${ident}) is ready to attach"
+          echo "bin=$bin" >> "$GITHUB_ENV"
+
+      - name: Attach the binary to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The asset name is the file's basename, "firmware.bin" — the
+          # [ota] config's `asset` key. --verify-tag: the release must be
+          # the pushed tag, not a branch. --target pins the release's
+          # target_commitish to the tagged commit: the server composes
+          # the identity from that field (server/src/releases.rs refuses
+          # a non-sha), and GitHub's default is the repo's default branch.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release $tag already exists (re-run) — re-pinning the target, then replacing the asset"
+            # --clobber replaces the asset bytes but NOT the release's
+            # target_commitish: a force-moved tag or a pre-existing
+            # release would leave a stale commit there — servable bytes
+            # with a wrong composed identity. Re-pin it explicitly.
+            gh release edit "$tag" --target "$full" --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" "$bin" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$bin" \
+              --verify-tag \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$full" \
+              --title "$tag" \
+              --notes "Board firmware for \`$tag\` — build identity \`$ident\`. The push server fetches/verifies this asset per docs/OTA_VALIDATION.md."
+          fi
+
+      - name: Verify the release is exactly what the server's fetcher requires
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(sha256sum "$bin" | cut -d' ' -f1)"
+          # server/src/releases.rs refuses an asset without a
+          # "sha256:<hex>" digest field and composes "<tag>-g<sha7>" from
+          # the release's target_commitish. GitHub computes asset digests
+          # server-side shortly after upload — poll until it appears, then
+          # require it (and the commit) to match this build byte-for-byte.
+          digest=""
+          for _ in $(seq 1 20); do
+            digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
+              --jq '.assets[] | select(.name == "firmware.bin") | .digest')"
+            [ -n "$digest" ] && break
+            sleep 6
+          done
+          if [ "$digest" != "sha256:$sha" ]; then
+            echo "asset digest is '$digest' but the built image is sha256:$sha — the server's fetcher would refuse this release" >&2
+            exit 1
+          fi
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.target_commitish')"
+          if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+            echo "release target_commitish '$commit' is not the tagged build commit — the server would compose a wrong identity" >&2
+            exit 1
+          fi
+          echo "release $tag: asset firmware.bin (sha256:$sha) at commit $commit — the fetcher's digest and identity preconditions hold"

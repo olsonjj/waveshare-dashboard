@@ -1,7 +1,10 @@
-# OTA validation runbook — first end-to-end update (ticket 03)
+# OTA validation runbook — end-to-end OTA updates
 
 The on-hardware acceptance pass for [specs/spec-ota.md](../specs/spec-ota.md).
-Every step below lists its **prerequisites** and the **expected
+Steps 0–5 (ticket 03) validate the chain with a locally seeded cache;
+steps 6–8 (ticket 04) cover the CI release path, the pacing experiment
+that gates auto mode, and the hands-off full chain. Every step below
+lists its **prerequisites** and the **expected
 observations** that make it a pass. Server-side decisions, the receiver
 state machine, the wire shapes, pacing, resume, and backoff are already
 covered by the host test suites (`just test`, `just test-fw`); this
@@ -192,8 +195,8 @@ the radio-budget constraint this repo was rearchitected around).
 4. **If anything ghosts:** lower the pacing (`ack_window = 2`, then 1,
    and/or `chunk_size = 1024` in `server/config.toml`), restart the
    server, and repeat. Pacing is server-side precisely so this needs
-   no reflash — tuning it against the ghosting threshold is ticket 04's
-   pacing work.
+   no reflash — the full tuning procedure is step 7's pacing
+   experiment, which is also the gate for enabling auto mode.
 
 ## Step 5 — how to read the transfer indicator
 
@@ -210,11 +213,221 @@ the radio-budget constraint this repo was rearchitected around).
   reported offset when the socket relinks — at which point the
   `UPDATE` pill reappears with it.
 
+## Step 6 — the CI release path (what a tag push produces)
+
+`.github/workflows/release.yml` runs on every tag push. **Prerequisites:**
+the repository secrets below; nothing else. **Expected:** the run goes
+green and the GitHub Release named `<tag>` carries a verified
+`firmware.bin`. Each run:
+
+1. Checks out the tagged commit and asserts the release identity
+   composes unambiguously: the tag matches `pre_build_version.py`'s
+   charset rule (`[A-Za-z0-9._+-]+`), `git rev-parse --short=7 HEAD`
+   is exactly the 7-char prefix of the full sha, and the tree is
+   clean (a `-dirty` identity would never exact-match and the server
+   would re-offer forever). The composed identity — `<tag>-g<sha7>` —
+   is byte-for-byte the convention `just ota-seed` follows locally, so
+   a CI release and a locally seeded cache are interchangeable.
+2. Generates `firmware/include/secrets.h` from repository secrets (the
+   header is gitignored and chmod 600; values are never echoed).
+3. Builds with `FW_VERSION=<tag> pio run` and asserts the generated
+   `firmware/include/fw_version.h` embeds exactly `<tag>-g<sha7>`
+   before anything is published.
+4. Creates the GitHub Release (name = tag) and attaches the binary as
+   `firmware.bin` — the `[ota]` config's `asset` name. A re-run of the
+   workflow replaces the asset instead of failing.
+5. Verifies the release is exactly what `server/src/releases.rs`
+   requires before finishing: the asset's GitHub-published `digest`
+   is `sha256:<hex>` matching the built bytes, and the release's
+   `target_commitish` is the tagged commit (the release is created
+   with `--target` pinned to that sha, because GitHub's default
+   `target_commitish` — the default branch — would make the fetcher
+   reject the release). The server refuses an asset without a digest
+   — a red run means the server would refuse the release, not that a
+   subtle mismatch slipped through.
+
+**Repository secrets** (Settings → Secrets and variables → Actions,
+matching the local `secrets.h` template):
+
+| secret | value |
+|---|---|
+| `FW_WIFI_SSID` | the board's Wi-Fi network name |
+| `FW_WIFI_PASS` | the board's Wi-Fi password |
+| `FW_PUSH_SERVER_HOST` | the push server's LAN address |
+| `FW_PUSH_SERVER_PORT` | optional — the server's `listen_port`; defaults to 8421 |
+
+Remember the spec's caveat: the released binary carries these
+credentials and lives on GitHub — it is only as private as the repo.
+
+For the server to serve a CI release, `[ota]` points at the real thing:
+`repo = "olsonjj/waveshare-dashboard"`, `tag = "<the pushed tag>"`,
+`asset = "firmware.bin"`. On startup the server fetches the release
+metadata + asset, verifies the digest, composes `<tag>-g<sha7>` from
+the release's `target_commitish`, and caches both under
+`server/data/ota/` — the same pair of files step 1 seeds by hand. (The
+asset `digest` field is GitHub's own sha256 of the uploaded file,
+published by the API shortly after upload; the workflow polls for it
+so a green run guarantees the fetcher can read it.)
+
+## Step 7 — the pacing experiment (owner-run, on hardware: the auto-mode gate)
+
+The spec's explicit device-verification gate: **auto mode is enabled by
+config only after a full transfer with zero ghosting artifacts at the
+chosen pacing**, observed with the panel-glitch watcher tooling, with
+the 1 s push stream live and clean throughout. Until that evidence
+exists, the config stays `mode = "log-only"`.
+
+**Prerequisites:** a board on an older build (any `dev-…` identity), a
+verified release cached (step 1's seed or step 6's real fetch), and the
+server's pacing at the current defaults: `chunk_size = 2048`,
+`ack_window = 4`.
+
+1. Start the watchers on the Mac (from the repo root):
+
+   ```sh
+   nohup python3 firmware/tools/cam_watch.py > /tmp/cam_watch.log 2>&1 &
+   nohup python3 firmware/tools/glitch_watch.py /dev/cu.usbmodem5B901265491 3600 > /tmp/glitch_watch.log 2>&1 &
+   ```
+
+   `cam_watch.py` is the primary instrument: it photographs the physical
+   panel, detects ghost rows in the live image, and cross-triggers a
+   synchronous frame dump (`~/.glitchwatch/trig_queue`) when one fires.
+   `glitch_watch.py` gets the **long** snapshot interval (3600 s — its
+   second CLI argument) so its periodic `SNAPSHOT` never lands inside
+   the transfer window. It still records the timestamped serial log (the
+   board's `[ota]` lines) and serves the cross-triggered dumps — see
+   `docs/GHOSTING_INVESTIGATION.md` §5 for the quick reference (data
+   dir, port, aiming the camera).
+
+   The freeze caveat, stated honestly: the dump commands are stripped
+   from the current build (`main.cpp`; see docs/NOTES.md), so on it the
+   board silently ignores `SNAPSHOT`/`LVSNAP` and nothing ever freezes
+   — `glitch_watch.py` is then purely the serial logger. On a
+   diagnostic build with the dumps restored, note `glitch_watch.py`'s
+   hard-coded **300 s** `LVSNAP` cadence (the snapshot interval does
+   not cover it): a dump landing mid-transfer briefly freezes the panel
+   and is expected, not evidence — annotate and exclude any mid-transfer
+   `SNAP LV…` window in its event log when judging the run (and restart
+   the watcher just before power-cycling to reset its 300 s clock, so
+   the first LVSNAP fires before the transfer starts).
+
+2. Power-cycle the board; note the wall-clock time. The transfer starts
+   on its hello.
+
+3. **Record during the transfer:**
+   - cam_watch output: any `CAM ghost? rows=…` line inside the transfer
+     window (there should be none), plus its event log and the
+     `~/.glitchwatch/cam/` burst PNGs if one fires;
+   - glitch_watch's serial.log: the board's `[ota] offer accepted` →
+     `[ota] image verified — requesting reboot` sequence;
+   - the server console: `offering …` → `board accepted the update
+     offer` → `board reports the update done`, with timestamps — they
+     give the transfer duration at this pacing;
+   - the step-4 eyeball pass: clock ticks every second, now-line moves,
+     no torn rows/ghost bands, `UPDATE` pill up throughout.
+
+4. Keep the watchers running through the reboot and ~5 min into the new
+   build — the pending-verify → `image self-validated` window is part
+   of the run's evidence too (the booting image's radio pattern belongs
+   to it).
+
+5. Judge the run against the decision table, adjust
+   `server/config.toml` (restart the server, power-cycle the board,
+   repeat the full transfer):
+
+   | observation | move | radio-budget rationale |
+   |---|---|---|
+   | zero artifacts at 2048/4 | accept as the production pacing, or optionally try `ack_window = 8` for a shorter transfer | the window is the chunks in flight before the server waits for acks — the in-flight burst is the radio duty cycle; only accept 8 if a full run stays artifact-free |
+   | any artifact | `ack_window = 2` | halves the contiguous in-flight burst |
+   | still any | `ack_window = 1` | stop-and-wait: the radio goes idle between single chunks — maximally conservative |
+   | still any at 1 | also `chunk_size = 1024` | halves the bytes per burst (any value ≤ `OTA_CHUNK_BINARY_MAX`, 2048, works) |
+   | still any | stop — do not enable auto mode; correlate cam trigger times with the serial log's OTA phase | OTA cannot ship at a safe pacing with this build — that is a finding, not a tuning failure |
+
+6. **Sign-off:** the accepted pacing is what the `[ota]` config records
+   (`chunk_size`/`ack_window`), and auto mode is switched on only on
+   the run that produced a full transfer with zero ghosting artifacts
+   and a clean live stream. Keep the watcher logs and event files from
+   that run as the evidence record.
+
+## Step 8 — the full-chain hands-off demo (tag → release → cache → board)
+
+The spec's endgame: after the tag push, no operator action anywhere.
+Run the log-only dress rehearsal first.
+
+**Prerequisites:** step 6's repository secrets set; the board linked
+once over USB (`just fw-flash` — the bootstrap path) and running an
+older build; the server running at the address the CI secrets name,
+with `[ota]` `repo`/`tag`/`asset` pointing at the real release and the
+pacing values from step 7 (or the defaults — in which case keep
+`mode = "log-only"` until step 7's evidence is in).
+
+**Dress rehearsal (log-only):**
+
+1. `server/config.toml`: `[ota] enabled = true`, `mode = "log-only"`,
+   `repo = "olsonjj/waveshare-dashboard"`, `tag = "v1.2.3"` (the tag you
+   are about to push), `asset = "firmware.bin"`.
+2. Push the tag: `git tag v1.2.3 && git push origin v1.2.3`. Watch the
+   Actions run: its last line should read `release v1.2.3: asset
+   firmware.bin (sha256:…) at commit … — the fetcher's digest and
+   identity preconditions hold`.
+3. Restart the server. **Expected:** `[ota] verified release
+   v1.2.3-g<sha7> ready (sha256 …, … bytes, fetched + cached, mode
+   log-only)` — the image came from GitHub, not the local seed; the
+   cache is `server/data/ota/v1.2.3.{bin,json}`. If step 1 seeded this
+   tag, delete `server/data/ota/v1.2.3.*` first — otherwise the
+   startup fetch is a cache hit and the rehearsal silently proves
+   nothing about the GitHub path (the expected origin in the log line
+   is `fetched + cached`; `cache` means the rehearsal did not fetch).
+4. Power-cycle the board. **Expected:** the server logs `[ota] update
+   available: board dev-… -> release v1.2.3-g<sha7> (log-only mode:
+   not offered)` and the board never sees a single OTA line — it
+   stays on its old build, dashboard live.
+
+**The real run (auto):**
+
+1. Set `mode = "auto"` — only once step 7's gate is met — restart the
+   server, and power-cycle the board (or just let it reconnect).
+2. **Expected, server console:** `[ota] offering v1.2.3-g<sha7> to
+   board on dev-…` → `[ota] board accepted the update offer` →
+   `[ota] board reports the update done — expecting it to reboot into
+   the new build`. **Board console:** the step-2 sequence (`offer
+   accepted` → `image verified — requesting reboot` → `rebooting into
+   the new image`). **Screen:** the `UPDATE` pill through the transfer,
+   the `REBOOTING` notice, then the new build boots.
+3. **Expected, after the reboot:** the board's hello reports
+   `v1.2.3-g<sha7>` and the server logs `[ota] board is current on
+   v1.2.3-g<sha7>` (no second offer); the board console shows
+   `[fw] v1.2.3-g<sha7>`, `[ota] booted in PENDING_VERIFY`, and about a
+   minute later `[ota] image self-validated — marked valid (rollback
+   cancelled)`.
+4. The pass is the whole chain with hands off: after the
+   `git push origin <tag>`, the only physical events are the board
+   updating, rebooting, and carrying on.
+
+Notes:
+
+- The server fetches at startup, cache-first: a newly pushed tag is
+  picked up by a server restart. Each connected board is checked
+  against the release on its next hello.
+- The cache accumulates one `<tag>.bin` + `<tag>.json` pair per tag;
+  old tags can be deleted by hand from `server/data/ota/`.
+- A red Actions run is not a safe-by-construction state: a failed
+  final verification can leave a release on GitHub whose asset or
+  target is wrong. Inspect and fix (or delete the release) before
+  pointing the server at it. In depth: the server independently
+  re-verifies the asset digest on fetch, and its identity-mismatch
+  warning (the `[ota] IDENTITY MISMATCH: …` line) surfaces a wrong
+  composition if a mismatched image ever got through anyway.
+
 ## What is NOT covered here (and where it is)
 
-- CI-built releases from GitHub and the secrets workflow: ticket 04.
-- Pacing auto-mode evidence (glitch watcher measurements, tuned
-  window/chunk numbers): ticket 04.
-- `log-only` mode: set `mode = "log-only"` and re-run step 2's start;
-  the pass is the server logging `update available … (log-only mode:
-  not offered)` and the board never seeing a single OTA line.
+- Signed images, Secure Boot v2, flash encryption, the anti-rollback
+  eFuse counter: out of scope by the spec (a future hardening spec).
+- Anything only a real tag push can prove — the live GitHub Release,
+  GitHub's digest publication on the real asset, the actual runner
+  build: step 6's assertions cover them statically; the first real
+  tag run is the owner's confirmation.
+- `log-only` mode by itself: set `mode = "log-only"` and re-run step 2's
+  start; the pass is the server logging `update available … (log-only
+  mode: not offered)` and the board never seeing a single OTA line —
+  and it is run as part of step 8's dress rehearsal.
