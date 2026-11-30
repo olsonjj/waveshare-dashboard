@@ -100,25 +100,10 @@ pub struct RemotePusher {
 
 impl RemotePusher {
     /// Config from env: REMOTE_URL (remote base URL) and PUSH_TOKEN.
-    /// The required vars are read, trimmed, and checked like config.rs
-    /// values. Unset or partially set = `None` (disabled), logged once
-    /// — run locally with zero setup and identical poll behavior.
+    /// Unset or partially set = `None` (disabled), logged once — run
+    /// locally with zero setup and identical poll behavior.
     pub fn from_env() -> Option<RemotePusher> {
-        let url = std::env::var("REMOTE_URL").ok();
-        let token = std::env::var("PUSH_TOKEN").ok();
-        match (url, token) {
-            (Some(u), Some(t)) => Some(RemotePusher::new(u.trim(), t.trim())),
-            (None, None) => {
-                println!("[remote] REMOTE_URL/PUSH_TOKEN unset — remote history push disabled");
-                None
-            }
-            _ => {
-                eprintln!(
-                    "[remote] REMOTE_URL and PUSH_TOKEN must both be set — remote history push disabled"
-                );
-                None
-            }
-        }
+        from_vars(std::env::var("REMOTE_URL").ok(), std::env::var("PUSH_TOKEN").ok())
     }
 
     /// The enabled constructor: real HTTP with the bounded-attempt
@@ -144,17 +129,21 @@ impl RemotePusher {
     /// prepares zero rows (the metadata upsert is a harmless duplicate,
     /// idempotent on the remote's `(date, bucket_idx)`/date keys).
     pub fn prepare(&self, st: &DayState) -> Prepared {
-        let rows: Vec<BucketRow> = match &self.snapshot {
-            Some(p) if p.date == st.date => (0..N_BUCKETS)
-                .filter(|&i| p.kwh[i] != st.kwh[i] || p.wh_start[i] != st.wh_start[i])
+        // One shared row-collection shape; only the predicate differs:
+        // same day = diff against what the remote already has, fresh day
+        // (first push or local-midnight rollover) = every bucket that
+        // holds any data.
+        let rows: Vec<BucketRow> = {
+            let changed: Box<dyn Fn(usize) -> bool + '_> = match &self.snapshot {
+                Some(p) if p.date == st.date => Box::new(move |i| {
+                    p.kwh[i] != st.kwh[i] || p.wh_start[i] != st.wh_start[i]
+                }),
+                _ => Box::new(|i| st.kwh[i] >= 0.0 || st.wh_start[i] >= 0.0),
+            };
+            (0..N_BUCKETS)
+                .filter(|&i| changed(i))
                 .filter_map(|i| bucket_row(st, i))
-                .collect(),
-            // first push of a day (fresh start or local-midnight
-            // rollover): every bucket that holds any data
-            _ => (0..N_BUCKETS)
-                .filter(|&i| st.kwh[i] >= 0.0 || st.wh_start[i] >= 0.0)
-                .filter_map(|i| bucket_row(st, i))
-                .collect(),
+                .collect()
         };
         Prepared {
             batch: IngestBatch {
@@ -228,6 +217,24 @@ impl RemotePusher {
     }
 }
 
+/// The disable/set decision, injectable so tests never touch process
+/// env. Both vars set = enabled; otherwise disabled with a one-time log.
+fn from_vars(url: Option<String>, token: Option<String>) -> Option<RemotePusher> {
+    match (url, token) {
+        (Some(u), Some(t)) => Some(RemotePusher::new(u.trim(), t.trim())),
+        (None, None) => {
+            println!("[remote] REMOTE_URL/PUSH_TOKEN unset — remote history push disabled");
+            None
+        }
+        _ => {
+            eprintln!(
+                "[remote] REMOTE_URL and PUSH_TOKEN must both be set — remote history push disabled"
+            );
+            None
+        }
+    }
+}
+
 /// One expanded row; `None` when the slot holds no data at all (both
 /// kwh and wh_start at the -1 sentinel — never sent as numbers).
 fn bucket_row(st: &DayState, i: usize) -> Option<BucketRow> {
@@ -248,6 +255,56 @@ fn bucket_row(st: &DayState, i: usize) -> Option<BucketRow> {
 mod tests {
     use super::*;
 
+    /// An in-process HTTP peer answering 200 to every request (runs until
+    /// the test binary exits, like the integration fake's hung threads).
+    /// The ONLY way these tests advance a pusher's snapshot is a real
+    /// `push` — the spec keeps tests out of module internals (Testing
+    /// Decisions, spec-remote-history.md).
+    fn ok_remote() -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == *b"\r\n\r\n") && parse_length(&buf) <= 0 {
+                        break;
+                    }
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// -1 = no Content-Length found (or no body pending); callers only
+    /// need "is the request fully read". Headers arrive before body, so
+    /// a header-only buffer with no length means the read loop is done.
+    fn parse_length(buf: &[u8]) -> i64 {
+        let head = String::from_utf8_lossy(buf);
+        for line in head.lines() {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let target: i64 = v.trim().parse().unwrap_or(0);
+                let Some(split) = buf.windows(4).position(|w| w == *b"\r\n\r\n") else {
+                    return -1;
+                };
+                return target as i64 - (buf.len() - split - 4) as i64;
+            }
+        }
+        -1
+    }
+
     fn day(date: &str) -> DayState {
         let mut st = DayState::new(date);
         st.peak_w = 50_000;
@@ -260,10 +317,17 @@ mod tests {
         st
     }
 
-    /// Simulate a successful push without any HTTP: the unit tests pin
-    /// the diff logic; the HTTP side lives in the integration tests.
-    fn mark_pushed(pusher: &mut RemotePusher, prep: &Prepared) {
-        pusher.snapshot = Some(prep.pushed.clone());
+    /// Config decision logic — covers unset/partial/set WITHOUT
+    /// process-env mutation (the env wiring itself, `from_env`, is
+    /// exercised by the disabled-posture test in the integration file).
+    #[test]
+    fn config_logic_covers_unset_partial_and_set() {
+        let u = Some("http://example.invalid".to_string());
+        let t = Some("t".to_string());
+        assert!(from_vars(None, None).is_none());
+        assert!(from_vars(None.clone(), t.clone()).is_none());
+        assert!(from_vars(u.clone(), None).is_none());
+        assert!(from_vars(u, t).is_some());
     }
 
     #[test]
@@ -282,10 +346,11 @@ mod tests {
 
     #[test]
     fn steady_state_selects_only_changed_bucket() {
-        let mut pusher = RemotePusher::new("http://example.invalid", "t");
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new(&url, "t");
         let st = day("2026-11-30");
         let prep = pusher.prepare(&st);
-        mark_pushed(&mut pusher, &prep);
+        assert!(pusher.push(&prep), "first cycle pushes through the seam");
         let mut st2 = st;
         st2.kwh[37] = 1.2; // the live partial mutated
         let prep = pusher.prepare(&st2);
@@ -297,10 +362,11 @@ mod tests {
 
     #[test]
     fn unchanged_day_prepares_zero_rows_metadata_only() {
-        let mut pusher = RemotePusher::new("http://example.invalid", "t");
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new(&url, "t");
         let st = day("2026-11-30");
         let first = pusher.prepare(&st);
-        mark_pushed(&mut pusher, &first);
+        assert!(pusher.push(&first));
         let prep = pusher.prepare(&st);
         assert!(prep.batch.rows.is_empty(), "duplicate upsert of metadata only");
         assert_eq!(prep.batch.days.len(), 1);
@@ -308,10 +374,11 @@ mod tests {
 
     #[test]
     fn rollover_pushes_the_new_day_fresh() {
-        let mut pusher = RemotePusher::new("http://example.invalid", "t");
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new(&url, "t");
         let st_old = day("2026-11-30");
         let prep = pusher.prepare(&st_old);
-        mark_pushed(&mut pusher, &prep);
+        assert!(pusher.push(&prep));
         let st_new = day("2026-12-01");
         let prep = pusher.prepare(&st_new);
         // all set buckets of the NEW day, keyed with the new date

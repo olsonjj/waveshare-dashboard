@@ -415,15 +415,14 @@ fn board_feed_keeps_1s_cadence_while_the_remote_push_is_slow() {
 
 /* ---- the config-disabled posture ---- */
 
+// The unset/posture logic (unset, partial, both-set) is pinned by the
+// env-free `config_logic_covers_unset_partial_and_set` unit test in
+// remote_push.rs. This one exercises the real env wiring (`from_env`) —
+// removal only, never set_var, so it cannot poison sibling tests that
+// might someday read the same vars.
 #[test]
 fn unset_config_disables_the_pusher() {
-    // REMOTE_URL/PUSH_TOKEN are process env; only this test touches them
     std::env::remove_var("REMOTE_URL");
     std::env::remove_var("PUSH_TOKEN");
     assert!(RemotePusher::from_env().is_none());
-    std::env::set_var("REMOTE_URL", "http://example.invalid");
-    std::env::set_var("PUSH_TOKEN", "t");
-    assert!(RemotePusher::from_env().is_some());
-    std::env::remove_var("REMOTE_URL");
-    std::env::remove_var("PUSH_TOKEN");
 }

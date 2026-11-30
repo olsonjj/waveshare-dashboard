@@ -127,7 +127,8 @@ fn main() {
                     );
                     st.wh_7day = r.wh_7day;
                     let c = conn.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = store::save_today(&c, &st) {
+                    let saved = store::save_today(&c, &st);
+                    if let Err(e) = &saved {
                         eprintln!("[poll] db save failed: {e}");
                     }
                     let hist = store::load_history(&c, &lp.date, st.last_wh);
@@ -142,8 +143,15 @@ fn main() {
                     );
                     // snapshot the remote batch cheaply under the state lock;
                     // the actual push happens AFTER the lock is released (see
-                    // below) so the 1 s board feed is never delayed by the remote
-                    prepared = remote.as_ref().map(|rp| rp.prepare(&st));
+                    // below) so the 1 s board feed is never delayed by the remote.
+                    // Spec: push only after the SUCCESSFUL SQLite write — a
+                    // failed save pushes nothing (and advances no snapshot);
+                    // `resync` reconciles local and remote if they diverge.
+                    prepared = if saved.is_ok() {
+                        remote.as_ref().map(|rp| rp.prepare(&st))
+                    } else {
+                        None
+                    };
                 }
                 Err(e) => eprintln!("[poll] {e} — serving cached state"),
             }
