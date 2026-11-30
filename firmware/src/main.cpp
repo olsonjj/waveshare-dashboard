@@ -117,12 +117,6 @@ void setup()
     ota_board_set_backlight(board->getBacklight());
     ota_board_init();
     push_client_init();
-    /* scratch: broken-image drill — hang AFTER ota_board_init() so the
-     * boot counter can count this boot; before Wi-Fi so it never links,
-     * never validates. Revert after the step-3 re-run. */
-    Serial.printf("[scratch] broken-image drill: hanging setup()\n");
-    Serial.flush();
-    while (true) { delay(1000); }
 #else
     Serial.println("[dbg1] data layer disabled (glitch experiment)\n");
 #endif
