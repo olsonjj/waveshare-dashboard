@@ -60,7 +60,7 @@ void setup()
      * idle_core_mask matches the shipped idle posture (CPU0-only,
      * CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y) — whichever way the
      * vendored prebuilt reconfigure applies the field, the posture is
-     * the post-call state we intend (review note 2026-12-02); trigger_panic turns
+     * the post-call state we intend (review note 2026-11-30); trigger_panic turns
      * a trip into a real reset. ESP_ERROR_CHECK (the file's idiom for
      * framework calls it must not skip silently) means an arming
      * failure aborts — which for a pending-verify image is the safe

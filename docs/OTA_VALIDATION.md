@@ -308,7 +308,7 @@ image on every reset).
 6. Restore `main.cpp` and re-run step 2 to leave the board healthy.
 
 **Automated recovery variant (ticket 07 — task-WDT self-reset,
-PROCEDURE READY — HARDWARE DRILL PENDING (owner, on-device session)):**
+PASSED ON HARDWARE 2026-11-30, twice consecutively):**
 the same drill, but nobody touches the board's power: ticket 07 arms
 the task watchdog as the FIRST thing in `setup()` (`[wdt] armed — task
 WDT 120 s, panic on, loopTask + idle-CPU0 subscribed` right at the top
@@ -338,7 +338,22 @@ back. Expected timeline on the poison image (all hands-free):
    `[wdt] armed ...` line again — the marker that the watchdog armed on
    every image, not just the drill build.
 
-Note the coverage boundary (docs/NOTES.md 2026-12-02): the WDT watches
+**Observed 2026-11-30** (board + server consoles captured; full
+sequence in `docs/drill-2026-11-30-watchdog-take.md`, poison identity
+`brokenx2-wdt-gca84ecf`): the hands-free timeline ran as predicted, twice
+in a row — install from the healthy `dev-17fcd98` baseline →
+pending-verify boot 1 → hang (`[scratch] entering drill hang`) →
+**119 s after the hang**: `E ... task_wdt: Task watchdog got triggered.
+The following tasks/users did not reset the watchdog in time:` naming
+`loopTask (CPU 1)`, `Aborting.`, backtrace, `Rebooting...` → pending
+boot 2 → `[ota] 2 pending boots without validation — corrupting the
+entry CRC, rebooting to the previous slot` → healthy
+`[fw] dev-17fcd98` boot within ~2 s. Zero manual intervention; the
+manual power-cycle of step 3 item 4 is retired. The second cycle also
+exercised the re-arm path on a re-offer (`stale pending marker (prior
+install's label debris) — re-arming a fresh window`).
+
+Note the coverage boundary (docs/NOTES.md 2026-11-30): the WDT watches
 process liveness, not rendering — this drill covers the hang case
 (loop task blocked); a frozen render path with the loop still ticking
 is NOT covered and stays out of scope for ticket 07.

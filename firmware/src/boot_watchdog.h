@@ -2,8 +2,8 @@
  * boot_watchdog.h — pure boot-watchdog policy (ticket 07) + the named
  * numbers the arming glue leans on.
  *
- * Coverage scope (decided 2026-12-02 with the owner, docs/NOTES.md
- * "2026-12-02: Boot watchdog (ticket 07) — scope decision"): the task
+ * Coverage scope (decided 2026-11-30 with the owner, docs/NOTES.md
+ * "2026-11-30: Boot watchdog (ticket 07) — scope decision"): the task
  * watchdog watches PROCESS liveness, NOT rendering. It trips on
  * anything that blocks the loop task (the feeder) — a hang in setup(),
  * a wedged stack call, a stuck mutex wait, `while(true) delay()` —
@@ -29,7 +29,7 @@
  * the real interval); boot_wdt_trip_due() exists to pin that interval
  * arithmetic and the constants in the native Unity harness
  * (firmware/test/test_boot_watchdog/) so a casual edit cannot silently
- * weaken the coverage (review note 2026-12-02: no board-side caller —
+ * weaken the coverage (review note 2026-11-30: no board-side caller —
  * that is deliberate, the trip decision itself is hardware-enforced).
  */
 #ifndef BOOT_WATCHDOG_H
