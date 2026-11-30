@@ -361,13 +361,18 @@ static void ota_otadata_arm_pending_verify(void)
         return;
     }
     if (ota_otadata_pending(entries[active])) {
-        /* impossible ordering (two installs without an intervening
-         * validated boot) — treat as unusable state rather than stack
-         * a second marker on it */
-        Serial.println("[ota] FAILED to arm pending-verify (entry already "
-                       "marked) — image boots as pre-validated, no "
-                       "rollback safety this install");
-        return;
+        /* 2026-11-29 drill re-run (docs/drill-2026-11-29-logged-take.md):
+         * label debris from a PREVIOUS install lifetime is REACHABLE, not
+         * impossible — an exhausted marker (0xA5 + 0xff-2) survives the
+         * IDF install's entry write and its adopt-write rebuild, because
+         * flash cannot restore 1-bits short of an erase, and nothing
+         * else erases this entry's sector. Re-arm instead of refusing:
+         * the freshly committed image deserves a fresh pending window,
+         * and arm_pending + write_entry's own sector erase is exactly
+         * the physical reset (RAM bytes patched to 0xff first, then
+         * erase + write lands them on 0xffff). */
+        Serial.println("[ota] stale pending marker (prior install's "
+                       "label debris) — re-arming a fresh window");
     }
     ota_otadata_arm_pending(entries[active], 0);
     if (!otadata_write_entry((size_t)active, entries[active])) {

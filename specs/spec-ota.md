@@ -120,7 +120,18 @@ hello line on the socket it already holds.
   seq1/VALID entry for the partition that just booted (observed end
   to end: pristine otadata → boot → seq1/VALID). After every rollback
   the otadata is rebuilt automatically; no cleanup logic exists or is
-  needed. Power-loss windows of the label write are fail-safe by the
+  needed. **Sticky-debris lesson (added 2026-11-29, drill re-run in
+  docs/drill-2026-11-29-logged-take.md):** the adopt-write rebuild
+  PRESERVES the label bytes of the rebuilt entry — flash cannot
+  restore 1-bits short of a sector erase — so an exhausted marker
+  (attempts = max) from a previous install lifetime survives rollback,
+  self-heal, and even a later install's own entry write, making every
+  subsequent install to that slot insta-rollback on boot 1. The
+  installer therefore RE-ARMS over pre-marked entries (fresh marker,
+  attempts 0) instead of refusing — `arm_pending` + `write_entry`'s
+  own per-entry sector erase is the physical reset; pinned by
+  `test_arm_over_stale_exhausted_marker_rearms_fresh`. Power-loss
+  windows of the label write are fail-safe by the
   same arithmetic: the entry either carries the marker (rollback
   machinery armed), or doesn't (that install has pre-fix semantics —
   it boots, just without rollback safety — loud in the log). The

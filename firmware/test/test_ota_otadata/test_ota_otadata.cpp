@@ -241,6 +241,37 @@ void test_arm_pending_keeps_state_and_crc(void)
     TEST_ASSERT_TRUE(ota_otadata_entry_valid(e));   /* still bootable */
 }
 
+/* The 2026-11-29 drill re-run's fix (docs/drill-2026-11-29-logged-take.md):
+ * an exhausted marker from a PREVIOUS install lifetime is sticky in flash
+ * (nothing resets the label byte to more 1-bits short of an erase — the
+ * IDF install write and its adopt-write both preserve it). The board
+ * layer therefore RE-ARMS over the debris instead of refusing. This pins
+ * the seam that re-arm relies on: arm_pending over a stale exhausted
+ * marker yields a fresh window. The flash half of the story lives in
+ * ota_board.cpp: write_entry's sector erase lands the patched 0xff label
+ * bytes on physically erased flash. */
+void test_arm_over_stale_exhausted_marker_rearms_fresh(void)
+{
+    TEST_ASSERT_TRUE(load_capture());
+    uint8_t e[OTA_OTADATA_ENTRY_SIZE];
+    memcpy(e, entry(0), OTA_OTADATA_ENTRY_SIZE);
+    uint32_t state_before = ota_otadata_state(e);
+
+    /* a previous lifetime exhausted its counter on this slot */
+    ota_otadata_arm_pending(e, 2);
+    TEST_ASSERT_TRUE(ota_otadata_pending(e));
+    TEST_ASSERT_EQUAL_UINT8(2, ota_otadata_boot_attempts(e));
+
+    /* the board layer's re-arm: fresh window for the freshly committed
+     * image — marker present again, attempts back to 0 (in RAM; the
+     * device's write_entry erase makes it true in flash) */
+    ota_otadata_arm_pending(e, 0);
+    TEST_ASSERT_TRUE(ota_otadata_pending(e));
+    TEST_ASSERT_EQUAL_UINT8(0, ota_otadata_boot_attempts(e));
+    TEST_ASSERT_EQUAL_UINT32(state_before, ota_otadata_state(e)); /* VALID, untouched */
+    TEST_ASSERT_TRUE(ota_otadata_entry_valid(e));                 /* still bootable */
+}
+
 void test_pending_round_trip_with_attempts(void)
 {
     TEST_ASSERT_TRUE(load_capture());
@@ -327,6 +358,7 @@ int main(void)
     RUN_TEST(test_seq_wraparound_selects_the_newer_entry);
     RUN_TEST(test_arm_pending_keeps_state_and_crc);
     RUN_TEST(test_pending_round_trip_with_attempts);
+    RUN_TEST(test_arm_over_stale_exhausted_marker_rearms_fresh);
     RUN_TEST(test_corrupt_crc_rejects_the_entry);
     RUN_TEST(test_clear_pending_on_a_core_written_entry_is_a_noop);
     RUN_TEST(test_policy_constants);
