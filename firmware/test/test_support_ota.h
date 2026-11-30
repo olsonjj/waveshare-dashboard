@@ -1,11 +1,6 @@
 /* test_support_ota.h — shared fakes + helpers for the pure-OTA native
- * tests (review P2: duplicated code). Each test dir still builds its
- * own binary, but the definitions are identical — one header, one
- * `-I test` include path in the [env:native] build.
- *
- * Everything here is header-only and test-side only: the seams
- * (OtaStagingSink / OtaSha256 / OtaReboot) belong to the pure modules
- *; production code never includes this file. */
+ * tests (one header, one `-I test` include path in [env:native]).
+ * Test-side only; production never includes this. */
 
 #ifndef TEST_SUPPORT_OTA_H
 #define TEST_SUPPORT_OTA_H
@@ -19,11 +14,9 @@
 
 #include "ota_receiver.h"
 
-/* In-memory staging sink: the staged byte stream is what store()
- * appends to (the RAM buffer on the board); `committed` is the record
- * of the single flash pass — the assertion target for "no flash I/O
- * before a verified complete". Failure-injection flags let tests walk
- * the begin/store/commit error paths. */
+/* In-memory staging sink: `committed` records the flash pass, the
+ * assertion target for "no flash I/O before a verified complete".
+ * Failure flags walk the begin/store/commit error paths. */
 class FakeSink : public OtaStagingSink {
 public:
     size_t capacity_ = 1024 * 1024;   /* generous default; tests shrink it */
@@ -60,8 +53,7 @@ public:
     void abort() override { abort_calls++; }
 };
 
-/* Deterministic stand-in digest: a mixing sum of the bytes, expanded to
- * 32 bytes so a mismatch is easy to craft and a match easy to compute. */
+/* Deterministic stand-in digest; easy to craft a mismatch against. */
 class FakeSha256 : public OtaSha256 {
 public:
     uint32_t h = 0;
@@ -120,8 +112,7 @@ static inline std::string b64_of(const char* s)
     return b64((const uint8_t*)s, strlen(s));
 }
 
-/* The expected sha256 hex for a payload, using the SAME fake digest the
- * module's hasher seam computes in these tests. */
+/* Expected digest hex, using the same fake the module's seam computes. */
 static inline std::string sha_hex_of(const std::vector<uint8_t>& payload)
 {
     FakeSha256 h;

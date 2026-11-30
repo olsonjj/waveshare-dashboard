@@ -1,5 +1,5 @@
-//! contract.rs — the versioned push payload: the single seam between the
-//! server and the board (spec.md "Implementation Decisions").
+//! contract.rs — the versioned push payload: the single seam between
+//! the server and the board (spec.md).
 //!
 //! One JSON object per line, pushed over TCP every second. The board
 //! merges nothing: every line is the complete screen state.
@@ -35,8 +35,8 @@ pub struct ScreenState {
     pub watts_peak_today: u32,
     pub wh_7day: u32,
     /// kWh per 15-min bucket (96 entries); negative = future/unknown.
-    /// Vec because serde's derived array support stops at 32 — the wire
-    /// format (a flat 96-element JSON array) is identical.
+    /// Vec because serde's derived arrays stop at 32; the wire format is
+    /// the same flat array.
     pub kwh_15m: Vec<f32>,
     /// Daily kWh totals for the trailing 30 local days (index 29 = today);
     /// negative = no recorded data.

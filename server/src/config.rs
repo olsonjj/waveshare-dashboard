@@ -18,29 +18,23 @@ pub struct Config {
     pub db_path: String,
     #[serde(default = "default_poll_interval_s")]
     pub poll_interval_s: u64,
-    /// OTA firmware updates (specs/spec-ota.md). Absent section =
-    /// disabled — existing configs and the 1 s push stream are
-    /// unaffected.
+    /// OTA firmware updates (specs/spec-ota.md); absent = disabled.
     #[serde(default)]
     pub ota: OtaConfig,
 }
 
-/// The `[ota]` section. Defaults are the spec's pacing posture; they are
-/// only meaningful when `enabled = true` (the default-off default keeps
-/// a minimal config exactly as it was before OTA existed).
+/// The `[ota]` section; defaults are the spec's pacing posture.
 #[derive(Debug, Deserialize)]
 pub struct OtaConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_ota_mode")]
     pub mode: OtaMode,
-    /// Binary bytes per chunk line. Capped at the board's
-    /// `OTA_CHUNK_BINARY_MAX` (firmware/src/ota_receiver.h) so base64 +
-    /// JSON framing fits the board's 4096-byte line buffer.
+    /// Binary bytes per chunk line; capped at the board's
+    /// `OTA_CHUNK_BINARY_MAX` (line-buffer fit, see ota.rs).
     #[serde(default = "default_chunk_size")]
     pub chunk_size: u32,
-    /// Chunks in flight before the server waits for ota_acks — the
-    /// radio-pacing knob.
+
     #[serde(default = "default_ack_window")]
     pub ack_window: u32,
     /// GitHub release source: `"owner/name"` + release tag.
@@ -51,8 +45,7 @@ pub struct OtaConfig {
     /// Release asset filename (what the CI workflow attaches).
     #[serde(default = "default_asset")]
     pub asset: String,
-    /// Seconds a board-rejected release is not re-offered (poison-image
-    /// backoff).
+    /// Poison-image backoff: seconds a rejected release is not re-offered.
     #[serde(default = "default_backoff_s")]
     pub backoff_s: i64,
 }
@@ -82,10 +75,10 @@ fn default_poll_interval_s() -> u64 {
     60
 }
 fn default_ota_mode() -> OtaMode {
-    OtaMode::Auto // the spec's default: hands-off updates are the point
+    OtaMode::Auto
 }
 fn default_chunk_size() -> u32 {
-    OTA_CHUNK_BINARY_MAX // 2048: the board's own cap
+    OTA_CHUNK_BINARY_MAX
 }
 fn default_ack_window() -> u32 {
     4
@@ -116,10 +109,8 @@ fn validate_ota(ota: &OtaConfig) -> Result<(), String> {
     if ota.repo.trim().is_empty() || !ota.repo.contains('/') {
         return Err(format!("ota.repo {:?} must be \"owner/name\"", ota.repo));
     }
-    // mirror of pre_build_version.py's tag gate: git ref names can
-    // legally contain "/", which would nest the cache path ({tag}.bin)
-    // and can never exact-match a board build identity — so the tag is
-    // cache-filename-safe and identity-compatible by construction
+    // mirrors pre_build_version.py's tag gate: "/" would break the
+    // cache filename and can never exact-match a board identity
     if ota.tag.trim().is_empty()
         || !ota
             .tag
@@ -134,8 +125,7 @@ fn validate_ota(ota: &OtaConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Load the config file at `path`. The error string is printed verbatim
-/// at startup so a missing config tells the operator exactly what to do.
+/// Load the config file at `path`.
 pub fn load(path: &str) -> Result<Config, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         format!("cannot read {path}: {e} — copy config.example.toml to config.toml and fill it in")

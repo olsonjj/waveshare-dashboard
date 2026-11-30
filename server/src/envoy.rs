@@ -1,10 +1,8 @@
 //! envoy.rs — Enphase IQ Gateway poller (host side).
 //!
-//! GET https://<envoy>/ivp/pdm/energy every 60 s, Authorization: Bearer.
-//! The gateway serves TLS with a SELF-SIGNED cert; it is a verified
-//! device on our own LAN, so certificate verification is intentionally
-//! disabled (the same trust decision the board's direct path and the
-//! retired relay made).
+//! GET https://<envoy>/ivp/pdm/energy; cert verification is disabled —
+//! the gateway's self-signed TLS on our own LAN (same trust decision as
+//! the board's direct path).
 //!
 //! `watts_peak_today` is NOT read from the Envoy: the server tracks
 //! max(watts_now) observed today (spec "Implementation Decisions"); the
@@ -76,8 +74,7 @@ impl EnvoyClient {
         }
     }
 
-    /// One poll. Returns the reading or a human-readable error (logged,
-    /// retried on the next 60 s tick; the push keeps serving cached state).
+    /// One poll; errors are logged and retried on the next tick.
     pub fn fetch(&self) -> Result<EnvoyReading, String> {
         let url = format!("https://{}/ivp/pdm/energy", self.host);
         let resp = self

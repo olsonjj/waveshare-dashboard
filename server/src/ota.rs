@@ -1,28 +1,9 @@
 //! ota.rs — pure OTA decision module: the server half of the update
-//! protocol (specs/spec-ota.md).
-//!
-//! Everything that decides *whether* and *what* to send a board lives
-//! here with all I/O injected (prior art: the pure bucket accumulator in
-//! `buckets.rs`). The module never touches a socket, the GitHub API, or
-//! a clock: ticket 03's connection loop parses board lines as they
-//! arrive, calls `on_hello` / `on_ack` / `on_status` with an epoch, and
-//! writes the `OtaEvent::Send` payloads it gets back — interleaved with
-//! the unchanged 1 s screen-state pushes.
-//!
-//! Decisions owned here:
-//! - exact-match version compare (no semver, no ordering: any identity
-//!   different from the cached release's is updateable),
-//! - offer/decline per board connection (auto offers, log-only declines,
-//!   hello-less legacy connections are simply never driven and thus
-//!   never offered anything),
-//! - chunk scheduling under a configurable ack window (more chunks only
-//!   as ota_acks arrive; `complete` only once every byte is acked),
-//! - resume-from-offset after in-session reconnects,
-//! - reject backoff so a poison image can't create an offer/flash/reject
-//!   loop.
-//!
-//! Wire shapes (spec-ota "Implementation Decisions"), additive to the
-//! `"v": 1` line contract in `contract.rs`:
+//! protocol (specs/spec-ota.md). All I/O is injected: the caller parses
+//! board lines, calls the `on_*` handlers with an epoch, and writes the
+//! `OtaEvent::Send` payloads back, interleaved with the 1 s screen
+//! pushes. Wire shapes are additive to the `"v": 1` line contract in
+//! `contract.rs`:
 //!
 //! ```json
 //! board → server:  {"v":1,"hello":{"fw":"<tag-gsha>","ota_resume":{"fw":"<tag-gsha>","offset":N}}}
@@ -41,24 +22,21 @@ use serde::{Deserialize, Serialize};
 use crate::contract::CONTRACT_VERSION;
 
 /// Binary bytes per chunk line, mirrored from the board-side authority
-/// `firmware/src/ota_receiver.h` (`OTA_CHUNK_BINARY_MAX`): base64 (4/3 x)
-/// plus JSON framing must fit the board's 4096-byte line buffer with
-/// headroom. The config loader rejects any larger `chunk_size`.
+/// `firmware/src/ota_receiver.h`: base64 (4/3 x) plus JSON framing must
+/// fit the board's 4096-byte line buffer with headroom.
 pub const OTA_CHUNK_BINARY_MAX: u32 = 2048;
 
-/// The board's push-client line buffer, from the same header: the
-/// largest chunk line this module can emit must fit inside it.
+/// The board's push-client line buffer: the largest chunk line this
+/// module can emit must fit inside it.
 pub const OTA_LINE_BUFFER: usize = 4096;
 
 /// Update gating mode (`[ota] mode` in the server config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OtaMode {
-    /// Offer the update to an eligible board (the spec's default:
-    /// hands-off updates are the point).
+    /// Offer the update to an eligible board.
     Auto,
-    /// Log the available update and decline — the board keeps its
-    /// firmware; the operator flashes by hand.
+    /// Log the available update and decline; the operator flashes by hand.
     LogOnly,
 }
 
@@ -82,9 +60,7 @@ pub struct OtaParams {
     pub mode: OtaMode,
     /// Binary bytes per chunk line; 1..=`OTA_CHUNK_BINARY_MAX`.
     pub chunk_size: u32,
-    /// Chunks in flight before the server waits for ota_acks.
     pub ack_window: u32,
-    /// Seconds a board-rejected release is not re-offered.
     pub backoff_s: i64,
 }
 
@@ -100,11 +76,8 @@ impl OtaParams {
     }
 }
 
-/// Exact-match version compare (spec-ota: "no ordering logic, no
-/// semver"). The board is current only if its reported identity is
-/// byte-identical to the cached release's; ANY difference — older, newer,
-/// or a local `dev-…-dirty` build — is updateable, because the configured
-/// release is the single source of truth.
+/// Exact-match version compare (spec-ota: no ordering, no semver) — any
+/// difference from the release identity is updateable.
 pub fn fw_is_current(board_fw: &str, release_fw: &str) -> bool {
     board_fw == release_fw
 }
@@ -117,8 +90,7 @@ pub fn fw_is_current(board_fw: &str, release_fw: &str) -> bool {
 pub struct Hello {
     /// The board's embedded build identity (`"<tag>-g<sha>"`).
     pub fw: String,
-    /// In-session resume state, present only when the board reconnects
-    /// with a transfer in progress (RAM-only on the board).
+    /// Resume state, present only while a transfer is in flight.
     pub resume: Option<Resume>,
 }
 
@@ -145,11 +117,8 @@ pub enum BoardLine {
     Status { result: StatusResult, detail: Option<String> },
 }
 
-// Serde shapes: every message field is optional at the top level so
-// unknown fields are tolerated (additive contract), but the shapes of
-// KNOWN fields are strict — mirroring how the board tolerates the
-// server's lines. `v` is not a field here: the version gate above has
-// already demanded `"v": 1` before these shapes are trusted.
+// Serde shapes: unknown top-level fields tolerated, known fields strict.
+// `v` is checked before these are trusted.
 #[derive(Deserialize)]
 struct WireIn {
     #[serde(default)]
@@ -185,11 +154,9 @@ struct StatusIn {
     detail: Option<String>,
 }
 
-/// Parse one board→server line. Tolerant of unknown fields (additive
-/// contract), strict about the `"v": 1` gate and the shapes of known
-/// fields. `Ok(None)` = a valid `v:1` line carrying no message we know
-/// (log and ignore). A board never sends more than one message per line,
-/// so multiple is an error, not a guess.
+/// Parse one board→server line: tolerant of unknown fields, strict about
+/// the `"v": 1` gate. `Ok(None)` = no known message (log and ignore);
+/// multiple messages in one line is an error.
 pub fn parse_board_line(line: &str) -> Result<Option<BoardLine>, String> {
     let trimmed = line.trim_end();
     let val: serde_json::Value =
@@ -197,8 +164,7 @@ pub fn parse_board_line(line: &str) -> Result<Option<BoardLine>, String> {
     if !val.is_object() {
         return Err("line is not a JSON object".to_string());
     }
-    // the version gate: the whole point is that a future `"v": 2` peer
-    // gets a loud, logged refusal — never a best-effort misparse
+    // a future `"v": 2` peer gets a loud, logged refusal, not a misparse
     match val.get("v").and_then(|v| v.as_u64()) {
         Some(v) if v == CONTRACT_VERSION as u64 => {}
         other => return Err(format!("\"v\" gate: expected 1, got {other:?}")),
@@ -262,9 +228,7 @@ fn out_line(op: OutOp) -> String {
 }
 
 fn b64_encode(data: &[u8]) -> String {
-    // STANDARD: padded, canonical alphabet — the one encoding the board's
-    // strict decoder accepts (ota_receiver.h: "exactly one encoding of
-    // every payload")
+    // STANDARD is the one encoding the board's strict decoder accepts
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
@@ -273,15 +237,11 @@ fn b64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// The operator-facing early warning of an identity-mismatch loop
-/// (spec-ota: exact-match versioning means a board that reported `done`
-/// MUST come back reporting exactly the release it accepted). The
-/// connection loop keeps the last `done` release identity alive across
-/// connections (same server session) and calls this on every hello:
-/// `None` while the board reports the expected build (or nothing is
-/// expected yet), a loud one-line operator log when it does not —
-/// e.g. the new image failed to boot, was rolled back, or the release
-/// identity composition is wrong (the server would re-offer forever
-/// and never converge; that loop is exactly what this surfaces).
+/// (spec-ota expected-exact-match rule): `None` while the board reports
+/// the expected build, a loud log line when it does not. The connection
+/// loop keeps the last `done` release identity across connections and
+/// calls this on every hello; the mismatch case would mean the server
+/// re-offers forever without converging.
 pub fn identity_mismatch_log(expected: &str, hello_fw: &str) -> Option<String> {
     if expected == hello_fw {
         return None;
@@ -304,38 +264,27 @@ pub enum OtaEvent {
     Log(String),
 }
 
-/// Per-connection transfer state. One board is served at a time (the
-/// push loop replaces its single current connection), so this lives in
-/// the engine and is reset by `on_connect`; what must survive reconnects
-/// arrives in the next hello's `ota_resume` (the board's RAM state).
+/// Per-connection transfer state; reset by `on_connect` (what must
+/// survive reconnects arrives in the next hello's `ota_resume`).
 struct Transfer {
-    /// Next byte offset to send.
     next_offset: u32,
-    /// Chunks sent but not yet acked.
     in_flight: u32,
-    /// Highest ack offset seen (duplicates and stale acks are ignored).
     last_acked: u32,
-    /// `complete` has been sent; waiting for the board's final status.
     complete_sent: bool,
 }
 
 /// The server-side update decision engine. Constructed per accepted
-/// connection (push.rs) with the verified cached release; the
-/// connection loop calls `on_connect` per accepted board, then the
-/// `on_*` handlers with the parsed board lines and a wall-clock epoch.
-/// The reject backoff is NOT per-connection state: it is shared,
-/// session-scoped (like push.rs's done_fw) — a rollback reboot or
-/// socket blip must not reset the offer/flash/reject defense (spec
-/// story 13; the 2026-11-29 drill loops are the incident it prevents).
+/// connection (push.rs) with the verified cached release. The reject
+/// backoff is NOT per-connection: it is shared and session-scoped, so a
+/// rollback reboot or socket blip cannot re-arm an offer/flash/reject
+/// loop (spec story 13).
 pub type SharedBackoff = std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>;
 
 pub struct OtaEngine {
     params: OtaParams,
     release: Option<CachedRelease>,
-    /// release fw → epoch until which it is not re-offered. The spec's
-    /// (board, release) pair degenerates to the release identity here:
-    /// exactly one board is served (push.rs replaces the connection).
-    /// SHARED across every connection of the server session.
+    /// release fw → epoch until which it is not re-offered; SHARED
+    /// across every connection (exactly one board is served).
     backoff: SharedBackoff,
     transfer: Option<Transfer>,
 }
@@ -345,8 +294,7 @@ impl OtaEngine {
         OtaEngine::with_backoff(params, release, std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())))
     }
 
-    /// push.rs's constructor: hand the engine the session-scoped backoff
-    /// map so a rejection survives the connection that armed it.
+    /// push.rs's constructor: hands over the session-scoped backoff map.
     pub fn with_backoff(params: OtaParams, release: Option<CachedRelease>, backoff: SharedBackoff) -> Self {
         OtaEngine { params, release, backoff, transfer: None }
     }
@@ -355,13 +303,10 @@ impl OtaEngine {
         self.release.as_ref()
     }
 
-    /// A board connected: drop any transfer state from the previous
-    /// connection. The backoff map is SHARED and session-scoped — it
-    /// survives this reset (it is about the release, not the
-    /// connection: a rollback reboot reconnects, and the release the
-    /// board just rejected must stay on the backoff list). A
-    /// mid-transfer reconnect resumes via the hello's `ota_resume`,
-    /// never via leftover server state.
+    /// A board connected: drop transfer state (a mid-transfer reconnect
+    /// resumes from the hello's `ota_resume`, not from leftover state
+    /// here; the backoff map survives — it is about the release, not
+    /// the connection).
     pub fn on_connect(&mut self) {
         self.transfer = None;
     }
@@ -432,13 +377,10 @@ impl OtaEngine {
                 (r.offset, true)
             }
             // The board is mid-transfer on a DIFFERENT release and has no
-            // wire message to abort it (ota_receiver.h rejects any offer
-            // while a transfer is active — OTA_REJECT_IN_PROGRESS, and
-            // chunks at offset 0 then fail its strict offset check). A
-            // mid-session target switch can never succeed; an offer
-            // would be guaranteed-rejected and arm backoff on OUR
-            // release. Decline and tell the operator: the board must
-            // finish its current update (or reboot) first.
+            // wire message to abort it (ota_receiver.h
+            // OTA_REJECT_IN_PROGRESS): an offer would be guaranteed-
+            // rejected and arm backoff on OUR release. Decline instead:
+            // the board must finish its current update (or reboot) first.
             Some(r) => {
                 out.push(OtaEvent::Log(format!(
                     "[ota] board is mid-transfer on {} but the release is {} — declining: the board must finish its current update before a different release can be offered",
@@ -454,14 +396,9 @@ impl OtaEngine {
             last_acked: start,
             complete_sent: false,
         });
-        // the offer is skipped when resuming: the board's receiver still
-        // holds the transfer and would reject a duplicate offer
-        // (ota_receiver.h OTA_REJECT_IN_PROGRESS)
         if !resuming {
-            // spec user story 12: update progress visible in the server
-            // log — the transfer itself is otherwise silent until the
-            // board's `accepted` reply, so the offer is announced here.
-            // The resume path logs its own "resuming …" line above.
+            // the offer is skipped when resuming: the board's receiver
+            // still holds the transfer (OTA_REJECT_IN_PROGRESS)
             out.push(OtaEvent::Log(format!(
                 "[ota] offering {} to board on {}",
                 rel.fw, hello.fw
@@ -476,15 +413,10 @@ impl OtaEngine {
         out
     }
 
-    /// True between sending `complete` and the board's final status
-    /// (done/rejected): the connection loop pauses that connection's 1 s
-    /// screen pushes for exactly this window (ticket 05, push.rs). The
-    /// board's commit pass blocks its single data task for the whole
-    /// install (~40-60 s of flash erases), so it stops reading — pushes
-    /// into the filling TCP window would hit the server's 2 s write
-    /// timeout and kill the connection mid-install on EVERY update. The
-    /// pause is bounded by the push loop's own timeout, not by anything
-    /// here; `on_connect` and both final-status outcomes end it.
+    /// True between sending `complete` and the board's final status —
+    /// the window during which push.rs pauses that connection's 1 s
+    /// screen pushes (the board's install pass blocks its data task,
+    /// so pushes would hit the write timeout and kill the connection).
     pub fn awaiting_final_status(&self) -> bool {
         self.transfer.as_ref().is_some_and(|t| t.complete_sent)
     }
@@ -533,12 +465,11 @@ impl OtaEngine {
                 )));
             }
             StatusResult::Rejected => {
-                // Only a rejection of an in-progress transfer arms backoff:
-                // a stray or duplicate rejected with nothing offered this
-                // connection must not poison the release for the next
-                // hello. (A reject after `complete` is still in-transfer:
-                // the board verifies the hash on complete, and that
-                // poison-image case is exactly what backoff exists for.)
+                // Only a rejection of an in-progress transfer arms backoff —
+                // a stray reject must not poison the release. A reject
+                // after `complete` is still in-transfer (the board verifies
+                // the hash on complete), the poison-image case backoff
+                // exists for.
                 if self.transfer.is_some() {
                     if let Some(rel) = self.release.as_ref() {
                         let until = now + self.params.backoff_s;
@@ -572,16 +503,14 @@ impl OtaEngine {
     }
 
     /// Fill the ack window with chunk lines, and send `complete` only
-    /// once every byte of the image has been ACKED (the board verifies
-    /// the hash on complete; announcing it early would fail a truncated
-    /// image and trigger a pointless reject/backoff cycle).
+    /// once every byte is ACKED (the board verifies the hash on
+    /// complete; announcing it early would fail a truncated image).
     fn fill(&mut self, out: &mut Vec<OtaEvent>) {
         let Some(rel) = self.release.as_ref() else { return };
         let size = rel.bytes.len() as u32;
         let Some(t) = self.transfer.as_mut() else { return };
-        // the cap normally lives in config validation, but OtaParams is
-        // directly constructible — clamp here so the board's line-buffer
-        // invariant holds regardless of how the params were built
+        // clamp here so the board's line-buffer invariant holds even
+        // though OtaParams is directly constructible
         let chunk_size = self.params.chunk_size.min(OTA_CHUNK_BINARY_MAX);
         while t.in_flight < self.params.ack_window && t.next_offset < size {
             let start = t.next_offset as usize;
@@ -721,8 +650,7 @@ mod tests {
 
     #[test]
     fn parse_tolerates_unknown_fields_additive_contract() {
-        // unknown top-level fields AND unknown fields inside known
-        // messages must not break parsing (the additive `"v": 1` contract)
+        // additive contract: unknown fields must not break parsing
         let l = parse_board_line(
             "{\"v\":1,\"some_future_field\":42,\"hello\":{\"fw\":\"v1.2.3-g27fba66\",\"hw\":\"rev-b\"}}",
         )
@@ -745,8 +673,7 @@ mod tests {
 
     #[test]
     fn parse_v1_line_with_no_known_message_is_ignored() {
-        // a future board message the server doesn't know: tolerated,
-        // surfaced as None so the caller logs and moves on
+        // an unknown-but-valid message is surfaced as None
         assert!(parse_board_line("{\"v\":1,\"future_board_note\":{\"a\":1}}")
             .unwrap()
             .is_none());
@@ -771,7 +698,7 @@ mod tests {
 
     #[test]
     fn auto_mode_offers_update_to_board_on_a_different_build() {
-        let image = b"0123456789"; // 10 bytes
+        let image = b"0123456789";
         let mut eng = engine_auto(image);
         let events = eng.on_hello(&hello("dev-27fba66-dirty", None), 1000);
         let lines = sends(&events);
@@ -782,12 +709,9 @@ mod tests {
                 crate::releases::sha256_hex(image)
             )
         );
-        // window of 2 fills immediately after the offer
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[1], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":0,\"b64\":\"MDEyMw==\"}}\n");
         assert_eq!(lines[2], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":4,\"b64\":\"NDU2Nw==\"}}\n");
-        // spec user story 12: the offer is announced in the operator log
-        // before the board's `accepted` reply arrives
         assert_eq!(
             logs(&events),
             vec![format!("[ota] offering {REL_FW} to board on dev-27fba66-dirty")]
@@ -828,20 +752,17 @@ mod tests {
 
     #[test]
     fn legacy_connection_without_hello_gets_zero_ota_lines() {
-        // a legacy (pre-OTA) board never transmits; even a confused peer
-        // that sends acks/status without a hello gets nothing back
+        // a hello-less connection is never driven: nothing goes back
         let mut eng = engine_auto(b"0123456789");
         assert!(eng.on_ack(4).is_empty());
         let events = eng.on_status(StatusResult::Rejected, None, 1000);
         assert!(sends(&events).is_empty());
-        // and the stray rejection must NOT have armed backoff: nothing
-        // was offered this connection, so the next eligible hello offers
+        // the stray rejection must not have armed backoff
         let events = eng.on_hello(&hello("old-build", None), 2000);
         assert_eq!(sends(&events)[0], format!(
             "{{\"v\":1,\"ota\":{{\"op\":\"offer\",\"fw\":\"{REL_FW}\",\"size\":10,\"sha256\":\"{}\"}}}}\n",
             crate::releases::sha256_hex(b"0123456789")
         ));
-        // and after a genuine connect-only connection: still nothing
         eng.on_connect();
         assert!(eng.on_ack(8).is_empty());
     }
@@ -850,29 +771,25 @@ mod tests {
 
     #[test]
     fn chunks_flow_only_as_acks_arrive_within_the_window() {
-        // 10-byte image, 4-byte chunks, window 2
         let mut eng = engine_auto(b"0123456789");
         let events = eng.on_hello(&hello("old", None), 1000);
         // offer + exactly 2 chunks (window full)
         assert_eq!(sends(&events).len(), 3);
         assert_eq!(sends(&events)[2], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":4,\"b64\":\"NDU2Nw==\"}}\n");
 
-        // no ack: nothing more is due — pacing is ack-driven, not timed
-        // one ack (offset = bytes received so far = 8) frees one slot
+        // one ack (offset = bytes received so far) frees one slot
         let events = eng.on_ack(8);
         let lines = sends(&events);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":8,\"b64\":\"ODk=\"}}\n");
 
-        // final byte-range acked -> complete, and ONLY now
         let events = eng.on_ack(10);
         assert_eq!(sends(&events), vec!["{\"v\":1,\"ota\":{\"op\":\"complete\"}}\n"]);
     }
 
     #[test]
     fn complete_waits_for_the_final_ack_not_the_final_send() {
-        // window 2: chunks 0 and 4 go out; ack(4) sends chunk 8 (the
-        // last bytes) — complete must NOT follow until ack(10)
+        // window 2: ack(4) sends chunk 8, but complete must wait for ack(10)
         let mut eng = engine_auto(b"0123456789");
         eng.on_hello(&hello("old", None), 1000);
         let events = eng.on_ack(4);
@@ -928,8 +845,6 @@ mod tests {
         let resume = Some(Resume { fw: REL_FW.to_string(), offset: 8 });
         let events = eng.on_hello(&hello("old", resume), 1000);
         let lines = sends(&events);
-        // no offer: the board's receiver still holds the transfer and
-        // would reject a duplicate offer (OTA_REJECT_IN_PROGRESS)
         assert!(!lines.iter().any(|l| l.contains("\"offer\"")));
         assert_eq!(lines[0], "{\"v\":1,\"ota\":{\"op\":\"chunk\",\"offset\":8,\"b64\":\"ODk=\"}}\n");
         assert_eq!(logs(&events), vec![format!("[ota] resuming {REL_FW} from byte 8")]);
@@ -937,11 +852,8 @@ mod tests {
 
     #[test]
     fn resume_for_a_different_release_is_declined() {
-        // the board's receiver is mid-transfer on another release and has
-        // no wire message to abort it (OTA_REJECT_IN_PROGRESS on any
-        // offer): the only safe move is to decline — never an offer the
-        // board is guaranteed to reject (which would also arm backoff on
-        // OUR release for the next connection)
+        // mid-transfer on another release: decline, never an offer the
+        // board is guaranteed to reject
         let mut eng = engine_auto(b"0123456789");
         let resume = Some(Resume { fw: "v9.9.9-gdeadbee".to_string(), offset: 8 });
         let events = eng.on_hello(&hello("old", resume), 1000);
@@ -952,8 +864,7 @@ mod tests {
 
     #[test]
     fn resume_at_full_size_sends_complete_only() {
-        // board received every byte, then the link dropped before the
-        // server's complete arrived: resume at size -> just complete
+        // link dropped before `complete` arrived: resume at size -> complete
         let mut eng = engine_auto(b"0123456789");
         let resume = Some(Resume { fw: REL_FW.to_string(), offset: 10 });
         let events = eng.on_hello(&hello("old", resume), 1000);
@@ -965,9 +876,7 @@ mod tests {
 
     #[test]
     fn resume_offset_beyond_size_is_declined() {
-        // the board claims more bytes than the cached image has: the
-        // images disagree, so offer nothing (never a bogus resume)
-        let mut eng = engine_auto(b"0123456789");
+let mut eng = engine_auto(b"0123456789");
         let resume = Some(Resume { fw: REL_FW.to_string(), offset: 11 });
         let events = eng.on_hello(&hello("old", resume), 1000);
         assert!(sends(&events).is_empty());
@@ -996,12 +905,8 @@ mod tests {
 
     #[test]
     fn backoff_is_session_scoped_survives_the_connection_that_armed_it() {
-        // The P1 the 2026-11-29 review found: a per-connection backoff
-        // reset turns every rollback reboot or socket blip into an
-        // immediate re-offer — the offer/flash/reject loop spec story
-        // 13 forbids (observed live in the drill loops). The backoff
-        // map must be shared: a rejection on THIS connection declines
-        // the next connection's hello too.
+        // the 2026-11-29 drill-loop P1: the backoff map must be shared,
+        // so a rejection on one connection declines the next hello too
         let backoff = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let release = Some(test_release(b"0123456789"));
 
@@ -1010,8 +915,7 @@ mod tests {
         let events = conn1.on_status(StatusResult::Rejected, Some("hash mismatch"), 2000);
         assert!(logs(&events)[0].contains("backing off until epoch 5600"));
 
-        // the board reboots (rollback) and reconnects: a FRESH engine,
-        // same shared backoff map
+        // reboots and reconnects: fresh engine, same shared backoff map
         let mut conn2 = OtaEngine::with_backoff(params(4, 2), release.clone(), backoff.clone());
         conn2.on_connect();
         let events = conn2.on_hello(&hello("old", None), 3000);
@@ -1028,7 +932,6 @@ mod tests {
         conn3.on_status(StatusResult::Done, None, 6100);
         let mut conn4 = OtaEngine::with_backoff(params(4, 2), release, backoff);
         let events = conn4.on_hello(&hello("older-than-before", None), 6200);
-        // no backoff debris: offered (falling through the whole ladder)
         assert!(sends(&events).iter().any(|s| s.contains("\"offer\"")));
     }
 
@@ -1067,8 +970,7 @@ mod tests {
 
     #[test]
     fn awaiting_final_status_brackets_the_install_phase() {
-        // the push-pause window (ticket 05): armed exactly between the
-        // server sending `complete` and the board's done/rejected
+        // the push-pause window: `complete` -> done/rejected
         let mut eng = engine_auto(b"0123456789");
         assert!(!eng.awaiting_final_status(), "idle");
         eng.on_hello(&hello("old", None), 1000); // offer + window fill
@@ -1084,8 +986,6 @@ mod tests {
 
     #[test]
     fn rejected_final_status_also_ends_the_pause_window() {
-        // the board's commit failed: it replies rejected instead of
-        // done — the pushes must resume for both outcomes
         let mut eng = engine_auto(b"0123456789");
         eng.on_hello(&hello("old", None), 1000);
         eng.on_ack(4);
@@ -1103,9 +1003,8 @@ mod tests {
     fn on_connect_resets_transfer_state() {
         let mut eng = engine_auto(b"0123456789");
         eng.on_hello(&hello("old", None), 1000); // chunks 0,4 in flight
-        eng.on_connect(); // board dropped and reconnected without resume info
+        eng.on_connect(); // reconnected without resume info
         assert!(eng.on_ack(4).is_empty(), "stale ack from the old connection");
-        // a fresh hello without resume restarts cleanly from byte 0
         let events = eng.on_hello(&hello("old", None), 2000);
         assert!(sends(&events)[0].contains("\"offer\""));
         assert!(sends(&events).iter().any(|l| l.contains("\"offset\":0")));

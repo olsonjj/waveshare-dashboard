@@ -1,18 +1,9 @@
 /**
- * dashboard_ui.cpp — v2 "Solar Ops" dashboard, built to the design mockup.
- *
- * Screen 800x480, dark theme, two functional tabs:
- *   Tab 0 "SOLAR TELEMETRY" — current power card, total yield card,
- *                             96-bucket generation bar chart (15-minute
- *                             kWh; live data via dashboard_ui_set_chart).
- *   Tab 1 "HISTORY"         — 30-day / 26-week production views: window
- *                             total + best-period summary cards and a
- *                             Daily/Weekly bar chart (live data via
- *                             dashboard_ui_set_history).
- *
- * Static mock values only fill the cards until the first data poll;
- * a 1 s timer ticks the header clock from the system clock (TZ set in
- * main.cpp). Hand-rolled tab header for full badge/pill styling.
+ * dashboard_ui.cpp — v2 "Solar Ops" dashboard (800x480, dark theme):
+ *   Tab 0 "SOLAR TELEMETRY" — power/yield cards + 96-bucket bar chart.
+ *   Tab 1 "HISTORY"         — 30-day / 26-week views + summary cards.
+ * Mock values fill the cards until the first push line; a 1 s timer
+ * ticks the header clock (TZ set in main.cpp).
  */
 #include <time.h>
 #include "dashboard_ui.h"
@@ -31,7 +22,7 @@
 using namespace ui;
 
 /* ------------------------------------------------------------------ */
-/* big one-off buffers (area canvas) — SPIRAM on device, malloc on host */
+
 /* ------------------------------------------------------------------ */
 static void *ui_alloc_bytes(size_t n)
 {
@@ -47,7 +38,7 @@ static lv_obj_t *make_panel(lv_obj_t *parent, int w, int h)
 {
     lv_obj_t *p = lv_obj_create(parent);
     lv_obj_set_size(p, w, h);
-    lv_obj_set_style_pad_all(p, 0, 0);      /* children at exact coordinates */
+    lv_obj_set_style_pad_all(p, 0, 0);   /* children at exact coordinates */
     lv_obj_set_style_radius(p, radius_card, 0);
     lv_obj_set_style_bg_color(p, panel(), 0);
     lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
@@ -69,7 +60,7 @@ static lv_obj_t *make_label(lv_obj_t *parent, const char *txt, font_e f,
     return l;
 }
 
-/* pill badge; position set by caller (align_to chains) */
+
 static lv_obj_t *make_pill(lv_obj_t *parent, const char *text, lv_color_t fg,
                            lv_opa_t bg_opa, bool outlined = false,
                            lv_color_t bg = lv_color_black(),
@@ -116,7 +107,7 @@ static lv_obj_t *make_tri(lv_obj_t *parent, lv_color_t c, int w, int h)
     return cv;
 }
 
-/* sun icon, 20x20 */
+
 static lv_obj_t *make_sun_icon(lv_obj_t *parent)
 {
     static uint8_t buf[20 * 20 * 4];
@@ -146,8 +137,7 @@ static lv_obj_t *make_sun_icon(lv_obj_t *parent)
     return cv;
 }
 
-/* bar-chart icon, 20x20 (HISTORY tab): four ascending bars on a
- * shared baseline, amber like the Solar tab's sun */
+/* bar-chart icon, 20x20 (HISTORY tab) */
 static lv_obj_t *make_hist_icon(lv_obj_t *parent)
 {
     static uint8_t buf[20 * 20 * 4];
@@ -168,9 +158,8 @@ static lv_obj_t *make_hist_icon(lv_obj_t *parent)
     return cv;
 }
 
-/* Daily/Weekly mode-toggle icons (12x12): thin 4-bar day grid vs.
- * wide 3-bar week. Redrawn on state change (active = amber, inactive
- * = dim) because canvas pixels cannot be restyled. */
+/* Daily/Weekly toggle icons (12x12): canvas pixels cannot be restyled,
+ * so they are re-rastered on state change. */
 static uint8_t s_mode_icon_buf[2][12 * 12 * 4];
 
 static void draw_mode_icon(lv_obj_t *cv, bool weekly, lv_color_t c)
@@ -197,7 +186,7 @@ static void draw_mode_icon(lv_obj_t *cv, bool weekly, lv_color_t c)
     }
 }
 
-/* dashed line with persistent point storage */
+
 static lv_obj_t *make_dash(lv_obj_t *parent, lv_color_t c, int line_w,
                            int x, int y, int w_pt, int h_pt,
                            int dash_w, int dash_gap)
@@ -222,51 +211,45 @@ static lv_obj_t *make_dash(lv_obj_t *parent, lv_color_t c, int line_w,
 /* ------------------------------------------------------------------ */
 static lv_obj_t *tab_btn[2];
 static lv_obj_t *tab_underline[2];
-static lv_obj_t *s_power_val_lbl = nullptr;   /* CURRENT POWER card value (kW) */
-static lv_obj_t *s_power_peak_lbl = nullptr;  /* CURRENT POWER card peak row (kW) */
+static lv_obj_t *s_power_val_lbl = nullptr;   /* kW value */
+static lv_obj_t *s_power_peak_lbl = nullptr;  /* peak row */
 static lv_obj_t *s_power_unit_lbl = nullptr;  /* kW unit; re-aligned each update */
-static lv_obj_t *s_yield_val_lbl = nullptr;   /* TOTAL YIELD card value (kWh) */
-static lv_obj_t *s_yield_7d_lbl = nullptr;    /* 7 Day Yield bottom stat (kWh) */
-static lv_obj_t *s_yield_unit_lbl = nullptr;  /* kWh unit; re-aligned each update */
+static lv_obj_t *s_yield_val_lbl = nullptr;   /* kWh value */
+static lv_obj_t *s_yield_7d_lbl = nullptr;    /* 7-day bottom stat */
+static lv_obj_t *s_yield_unit_lbl = nullptr;
 static lv_obj_t *s_power_upd_lbl = nullptr;  /* last-updated pill label */
-static lv_obj_t *s_link_pill = nullptr;      /* header NETWORK LOST pill */
-static lv_obj_t *s_ota_view = nullptr;      /* full-screen "Updating Firmware" view */
-static lv_obj_t *s_ota_title_lbl = nullptr;  /* view title (Updating Firmware / Rebooting) */
-static lv_obj_t *s_ota_prog_lbl = nullptr;   /* view percent label */
-static lv_obj_t *s_ota_reconn_lbl = nullptr; /* view Reconnecting... line (link down mid-transfer) */
-static lv_obj_t *s_screen_blank = nullptr;   /* full-screen black cover: install-phase fallback blank */
-static lv_obj_t *s_fw_lbl = nullptr;         /* tiny firmware-identity label, bottom-right */
+static lv_obj_t *s_link_pill = nullptr;      /* NETWORK LOST pill */
+static lv_obj_t *s_ota_view = nullptr;       /* full-screen update view */
+static lv_obj_t *s_ota_title_lbl = nullptr;
+static lv_obj_t *s_ota_prog_lbl = nullptr;
+static lv_obj_t *s_ota_reconn_lbl = nullptr; /* Reconnecting line */
+static lv_obj_t *s_screen_blank = nullptr;   /* install-phase black cover */
+static lv_obj_t *s_fw_lbl = nullptr;         /* firmware identity, bottom-right */
 
 /* ---- coalesced update buffers ---------------------------------------
- * Full-refresh RGB mode: EVERY invalidation costs a full 800x480 PSRAM
- * re-render + scanout wait inside lv_timer_handler (see flush_cb). The
- * push stream (1 Hz), the clock (1 Hz), the now-line (1 Hz) and the perf
- * monitor (≈3 Hz) would otherwise dirty the screen several times per
- * second — each change paying the full-screen price. All public setters
- * therefore only buffer; a single 1 Hz timer applies everything pending
- * (clock, now-line, solar, chart, link pill) in one invalidated frame. */
+ * Full-refresh RGB mode makes every invalidation a full 800x480 re-render
+ * + scanout wait, so all public setters only buffer; a single 1 Hz timer
+ * applies everything pending in one invalidated frame. */
 static struct {
     bool pending;
     uint32_t watts_now, wh_today, watts_peak, wh_7day;
-    char updated[16];                 /* caller-built pill text, copied */
+    char updated[16];
 } s_pend_solar;
 static bool s_pend_chart_pending;
 static float s_pend_chart[96];        /* -1.0f = no bar */
 static struct { bool pending; bool up; } s_pend_link;
 static struct { bool pending; int state; uint8_t pct; char fw[40]; } s_pend_ota;
 
-/* history series (30 days / 26 Mon-Sun weeks, -1.0f = not recorded).
- * Doubles as the applied state: apply_history() reads them directly, so
- * a tab or mode switch re-renders without waiting for a fresh line. */
+/* history series (30 days / 26 weeks, -1.0f = not recorded); doubles as
+ * the applied state so tab/mode switches re-render without a fresh line */
 static float s_hist_days[30];
 static float s_hist_weeks[26];
 static bool s_hist_pending;
-/* the static mock card values stay until the first real push line —
- * a tab switch only re-applies once real data has arrived */
+
 static bool s_solar_ever_set, s_chart_ever_set;
 
-static void apply_chart(const float kwh[96]);   /* defined below; used at build */
-static void apply_history(void);                /* ditto */
+static void apply_chart(const float kwh[96]);
+static void apply_history(void);
 static void apply_solar(uint32_t, uint32_t, uint32_t, uint32_t, const char *);
 
 static lv_obj_t *tab_title[2];
@@ -274,15 +257,13 @@ static lv_obj_t *panel_solar, *panel_history;
 static lv_obj_t *clock_label;
 static int sel_tab = 0;
 
-/* generation-chart card: plot is placed at (14,38) inside the card */
+/* plot placed at (14,38) inside the chart card */
 static constexpr int CH_W = 748, CH_H = 214;
 static constexpr int PAD_L = 40, PAD_R = 12, PAD_T = 8, PAD_B = 24;
 static constexpr int PLOT_W = CH_W - PAD_L - PAD_R;   /* 696 */
 static constexpr int PLOT_H = CH_H - PAD_T - PAD_B;   /* 182 */
 
-/* 15-minute bar chart: one bar per quarter hour, index 0 = 12:00 AM
- * (index = hour*4 + min/15; 4 bars per hour). The push server sends all
- * 96 buckets every second — see spec.md / dashboard_ui_set_chart. */
+/* 15-minute bar chart, index = hour*4 + min/15. */
 static constexpr int N_BUCKETS  = 96;
 static constexpr int BAR_SLOT   = PLOT_W / N_BUCKETS;  /* 7 px per bucket */
 static constexpr int BAR_W      = 5;                   /* bar width, px  */
@@ -293,29 +274,26 @@ static lv_obj_t *s_y_lbl[N_YLBL];           /* y-axis labels (text only)  */
 static lv_obj_t *s_now_line;               /* current-time marker (2 px) */
 
 /* ---- history tab geometry ----------------------------------------
- * One pooled bar set shared by Daily (30 bars x 23-px slots, 15-px bars)
- * and Weekly (26 bars x 26-px slots, 18-px bars) in the same plot box
- * as the solar chart. The last index of the active window is the LIVE
- * period (today / current Mon-Sun week, green); completed periods use
- * the amber gradient; -1.0 entries render no bar. */
-static constexpr int N_HIST_DAYS  = 30;    /* trailing local days         */
-static constexpr int N_HIST_WEEKS = 26;    /* trailing Mon-Sun weeks      */
+ * One pooled bar set shared by Daily (30 bars) and Weekly (26 bars) in
+ * the same plot box; last index = the LIVE period (green). */
+static constexpr int N_HIST_DAYS  = 30;
+static constexpr int N_HIST_WEEKS = 26;
 static constexpr int N_HIST_BARS  = 30;    /* pooled bar objects          */
-static constexpr int N_HIST_XLBL  = 7;     /* reusable x-axis labels      */
+static constexpr int N_HIST_XLBL  = 7;
 static constexpr int HIST_SLOT_D = 23, HIST_BAR_W_D = 15;
 static constexpr int HIST_SLOT_W = 26, HIST_BAR_W_W = 18;
 
-static int hist_mode = 0;                    /* 0 = daily, 1 = weekly        */
+static int hist_mode = 0;
 
 static int hist_n(void)     { return hist_mode == 0 ? N_HIST_DAYS : N_HIST_WEEKS; }
 static int hist_slot(void)  { return hist_mode == 0 ? HIST_SLOT_D : HIST_SLOT_W; }
 static int hist_bar_w(void) { return hist_mode == 0 ? HIST_BAR_W_D : HIST_BAR_W_W; }
 static int hist_bar_left(int i)
 {
-    /* daily: 3-px side margin; weekly: 10-px — bars centered in slots */
+    /* bars centered in slots (mode-dependent side margin) */
     return PAD_L + (hist_mode == 0 ? 3 : 10) + i * hist_slot() + 4;
 }
-/* 4 exact integer grid intervals: daily 4 kWh, weekly 40 kWh steps */
+
 static float hist_chart_ymax(float peak_kwh)
 {
     float step = hist_mode == 0 ? 4.0f : 40.0f;
@@ -326,11 +304,10 @@ static float hist_chart_ymax(float peak_kwh)
 static lv_obj_t *s_hist_bar[N_HIST_BARS];
 static lv_obj_t *s_hist_y_lbl[N_YLBL];
 static lv_obj_t *s_hist_x_lbl[N_HIST_XLBL];
-static lv_obj_t *s_hist_title_lbl;          /* chart card title            */
+static lv_obj_t *s_hist_title_lbl;
 static lv_obj_t *s_hist_mode_btn[2];        /* DAILY / WEEKLY toggle       */
 static lv_obj_t *s_hist_mode_lbl[2];
 static lv_obj_t *s_hist_mode_icon[2];
-/* summary cards */
 static lv_obj_t *s_hist_total_title_lbl;
 static lv_obj_t *s_hist_total_pill_lbl;     /* coverage ("14 / 30 days")  */
 static lv_obj_t *s_hist_total_val_lbl, *s_hist_total_unit_lbl;
@@ -339,20 +316,16 @@ static lv_obj_t *s_hist_best_title_lbl;
 static lv_obj_t *s_hist_best_val_lbl, *s_hist_best_unit_lbl;
 static lv_obj_t *s_hist_best_date_lbl;
 
-/* Position the current-time line so it tracks the current 15-minute
- * bucket's amber bar, using the same geometry as build_chart_card().
- * The marker is 2 px and left-anchored; it sweeps flush inside the 5-px
- * bar — its left edge on the bar's left edge at m = 0, its right edge on
- * the bar's right edge at m = 14. Called from a 1-s lv_timer and once
- * at chart build. */
+/* Position the current-time line inside the current 15-min bucket's
+ * 5-px bar (sweeps flush left→right across the 15 minutes). */
 static void update_now_line(void)
 {
     if (!s_now_line) return;
     time_t now = time(nullptr);
     struct tm tmbuf;
     localtime_r(&now, &tmbuf);
-    int tod = tmbuf.tm_hour * 60 + tmbuf.tm_min;   /* minutes since midnight */
-    int bucket = tod / 15;                          /* bucket index 0..95 */
+    int tod = tmbuf.tm_hour * 60 + tmbuf.tm_min;
+    int bucket = tod / 15;
     int m = tod % 15;                               /* minutes into block */
     int bar_left = PAD_L + bucket * BAR_SLOT + (BAR_SLOT - BAR_W) / 2;
     int x = bar_left + m * (BAR_W - 2) / 14;        /* flush inside the bar */
@@ -373,9 +346,8 @@ static void select_tab(int idx)
         if (on) lv_obj_clear_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
         else    lv_obj_add_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
     }
-    /* The incoming panel re-applies the latest buffered data in this
-     * single render frame (PERFORMANCE.md: no stale panel, no extra
-     * frames). */
+    /* the incoming panel re-applies the latest buffered data in this
+     * single render frame (PERFORMANCE.md) */
     if (sel_tab == 0) {
         lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
@@ -402,9 +374,7 @@ static void tab_click_cb(lv_event_t *e)
     select_tab((int)(intptr_t)lv_event_get_user_data(e));
 }
 
-/* Daily/Weekly toggle in the history chart card: re-renders the whole
- * history view in the tapped frame (bars, axes, summary cards and the
- * toggle chrome itself). */
+/* Daily/Weekly toggle: re-renders the whole history view in one frame */
 static void hist_mode_cb(lv_event_t *e)
 {
     int m = (int)(intptr_t)lv_event_get_user_data(e);
@@ -516,11 +486,9 @@ static void build_header(lv_obj_t *scr)
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
 
-    /* --- network-lost alert pill: shown whenever the push link is down,
-     * left of the (decorative) signal bars; hidden once LINKED --- */
     s_link_pill = make_pill(header, "NETWORK LOST", color_alert(), opa_tint_14,
                             true, danger_tint(), FONT_BODY);
-    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);  /* right edge x≈630; bars start 635 */
+    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);  /* left of the signal bars */
     lv_obj_add_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *clk = lv_obj_create(header);
@@ -600,13 +568,10 @@ static void build_yield_card(lv_obj_t *parent)
     lv_obj_align_to(seven, tri, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
 }
 
-/* Default chart grid before the first data arrives (also what set_chart
- * falls back to when every bucket is missing): 0..2 kWh in 0.5 steps. */
+/* default grid 0..2 kWh in 0.5 steps (also the all-missing fallback) */
 static float chart_ymax(float peak_kwh)
 {
-    /* Round the peak bucket UP to the next multiple of 2.0 kWh so the
-     * 4-interval label grid (0..ymax) always lands on clean 0.5 steps
-     * (0/0.5/1.0/1.5/2.0 for ymax=2, 0/1.5/3.0/4.5/6.0 for ymax=6, ...). */
+    /* round up to a 2.0 kWh multiple so the 4-interval labels stay clean */
     float ymax = 2.0f * ceilf(peak_kwh / 2.0f);
     return ymax < 2.0f ? 2.0f : ymax;
 }
@@ -618,7 +583,7 @@ static void build_chart_card(lv_obj_t *parent)
 
     make_label(card, "SOLAR GENERATION - TODAY", FONT_TITLE, text(), 18, 10);
 
-    /* plot container: children use chart-local coordinates */
+    /* chart-local coordinates for children */
     lv_obj_t *plot = lv_obj_create(card);
     lv_obj_set_size(plot, CH_W, CH_H);
     lv_obj_set_pos(plot, 14, 38);
@@ -628,7 +593,7 @@ static void build_chart_card(lv_obj_t *parent)
     lv_obj_set_style_radius(plot, 0, 0);
     lv_obj_clear_flag(plot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    /* horizontal gridlines at the 4 label intervals (bottom is the baseline) */
+
     for (int k = 1; k < N_YLBL; k++) {
         make_dash(plot, grid(), 1, PAD_L,
                   PAD_T + PLOT_H - k * PLOT_H / 4, PLOT_W, 0, 3, 5);
@@ -643,8 +608,7 @@ static void build_chart_card(lv_obj_t *parent)
     lv_obj_set_style_border_width(base, 0, 0);
     lv_obj_clear_flag(base, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    /* current-time marker: thin full-height line, positioned by the
-     * 60-s now-timer; green reads as "live" against amber bars */
+    /* current-time marker (positioned each tick; green = live) */
     s_now_line = lv_obj_create(plot);
     lv_obj_set_size(s_now_line, 2, PLOT_H);
     lv_obj_set_pos(s_now_line, PAD_L, PAD_T);
@@ -656,7 +620,7 @@ static void build_chart_card(lv_obj_t *parent)
     lv_obj_clear_flag(s_now_line, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     update_now_line();
 
-    /* one bar per 15-min bucket, bottom-anchored; heights set by set_chart */
+    /* one bottom-anchored bar per bucket; heights set by set_chart */
     for (int i = 0; i < N_BUCKETS; i++) {
         lv_obj_t *b = lv_obj_create(plot);
         lv_obj_set_size(b, BAR_W, 0);
@@ -664,17 +628,17 @@ static void build_chart_card(lv_obj_t *parent)
                        PAD_T + PLOT_H);
         lv_obj_set_style_pad_all(b, 0, 0);
         lv_obj_set_style_radius(b, 3, 0);
-        lv_obj_set_style_bg_color(b, yellow(), 0);            /* bright top  */
-        lv_obj_set_style_bg_grad_color(b, color_power(), 0);  /* amber bottom */
+        lv_obj_set_style_bg_color(b, yellow(), 0);
+        lv_obj_set_style_bg_grad_color(b, color_power(), 0);
         lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_VER, 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(b, 0, 0);
         lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);   /* no data yet */
+        lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
         s_bucket_bar[i] = b;
     }
 
-    /* y-axis labels (card children, left gutter, right-aligned) */
+    /* y-axis labels, left gutter, right-aligned */
     for (int k = 0; k < N_YLBL; k++) {
         lv_obj_t *l = lv_label_create(card);
         lv_obj_set_style_text_font(l, font(FONT_BODY), 0);
@@ -686,9 +650,7 @@ static void build_chart_card(lv_obj_t *parent)
         s_y_lbl[k] = l;
     }
 
-    /* x-axis labels: one every 3 hours, centered on that hour's first
-     * bucket — 3 hours = 12 quarter-bucket slots (the old hourly chart
-     * used 3 slots; the multiplier was the 96-bucket conversion miss) */
+    /* x-axis labels: one every 3 hours = 12 bucket slots */
     static const char *const XTXT[8] =
         {"12a", "3a", "6a", "9a", "12p", "3p", "6p", "9p"};
     for (int k = 0; k < 8; k++) {
@@ -700,12 +662,10 @@ static void build_chart_card(lv_obj_t *parent)
                    cx - sz.x / 2, 38 + PAD_T + PLOT_H + 7);
     }
 
-    /* pre-data state: empty grid with the default 0..2 kWh labels */
     apply_chart(nullptr);
 }
 
-/* Internal: applies chart state to the live objects. Called by the 1 Hz
- * coalesce timer (and once at build for the empty-axis default). */
+/* Internal: applies chart state; 1 Hz timer + once at build. */
 static void apply_chart(const float kwh[N_BUCKETS])
 {
     if (!s_bucket_bar[0] || !s_y_lbl[0]) return;   /* init not run yet */
@@ -725,7 +685,7 @@ static void apply_chart(const float kwh[N_BUCKETS])
             continue;
         }
         int h = (int)(kwh[i] / ymax * (float)PLOT_H + 0.5f);
-        if (h < 2) h = 2;                        /* visible stub, even at 0.0 */
+        if (h < 2) h = 2;                        /* visible stub at 0.0 */
         if (h > PLOT_H) h = PLOT_H;
         lv_obj_set_height(b, h);
         lv_obj_set_y(b, PAD_T + PLOT_H - h);
@@ -741,9 +701,7 @@ static void apply_chart(const float kwh[N_BUCKETS])
     }
 }
 
-/* Public setter: buffers only — applied by the 1 Hz coalesce timer, so a
- * push line costs at most one invalidated frame (shared with the clock,
- * now-line and solar updates). Call under the LVGL adapter lock. */
+/* Public setter: buffers only, applied by the 1 Hz coalesce timer. */
 void dashboard_ui_set_chart(const float kwh[N_BUCKETS])
 {
     s_chart_ever_set = true;
@@ -752,10 +710,7 @@ void dashboard_ui_set_chart(const float kwh[N_BUCKETS])
     s_pend_chart_pending = true;
 }
 
-/* Public setter: buffers only — same coalescing contract as
- * dashboard_ui_set_solar (applied on the 1 Hz tick while the History
- * tab is visible; re-applied on tab/mode switches). Negative entries
- * mean "not recorded". Call under the LVGL adapter lock. */
+/* Public setter: buffers only; negative entries mean "not recorded". */
 void dashboard_ui_set_history(const float days_kwh[30], const float weeks_kwh[26])
 {
     for (int i = 0; i < N_HIST_DAYS; i++)
@@ -803,10 +758,8 @@ static void style_mode_btn(int i, bool active)
                    active ? solar_amber() : text_dim());
 }
 
-/* Internal: applies the buffered history state — bars, axes, toggle
- * chrome and summary cards — for the active mode. Called at build
- * (empty default), by the 1 Hz coalesce timer when on the history tab,
- * and immediately on tab / mode switches. */
+/* Internal: applies the buffered history state; at build, by the 1 Hz
+ * timer while visible, and immediately on tab/mode switches. */
 static void apply_history(void)
 {
     if (!s_hist_bar[0]) return;   /* init not run yet */
@@ -823,8 +776,7 @@ static void apply_history(void)
         ? "30 DAY TOTAL" : "26 WEEK TOTAL");
     lv_label_set_text(s_hist_best_title_lbl, daily
         ? "BEST DAY" : "BEST WEEK");
-    /* Toggle chrome only changes with the mode — restyle (and re-rasterize
-     * the 12x12 canvas icons) on mode switches, not on every 1 Hz apply. */
+    /* restyle (re-rasterizing the canvas icons) only on mode switches */
     static int styled_mode = -1;
     if (styled_mode != hist_mode) {
         for (int i = 0; i < 2; i++) style_mode_btn(i, i == hist_mode);
@@ -841,13 +793,11 @@ static void apply_history(void)
             if (v[i] > peak) { peak = v[i]; best = i; }
         }
     }
-    /* all-zero window (e.g. fresh install, before sunrise): the max never
-     * beats peak 0.0, so anchor BEST to the live period — otherwise the
-     * date label would render last - (-1) = 30 days / 26 weeks in the past */
+    /* all-zero window: anchor BEST to the live period, not -1 */
     if (count > 0 && best < 0) best = last;
     float ymax = hist_chart_ymax(peak);
 
-    /* pooled bars: completed periods amber gradient, live period green */
+    /* completed periods amber gradient, live period green */
     for (int i = 0; i < N_HIST_BARS; i++) {
         lv_obj_t *b = s_hist_bar[i];
         if (i >= n || v[i] < 0.0f) {   /* unused slot / not recorded */
@@ -881,8 +831,7 @@ static void apply_history(void)
         lv_label_set_text(s_hist_y_lbl[k], yl);
     }
 
-    /* dates anchor on the wall clock (RTC synced from the pushed epoch;
-     * see push_client) */
+    /* dates anchor on the wall clock, seeded from the pushed epoch */
     time_t now = time(nullptr);
     struct tm tmbuf;
     localtime_r(&now, &tmbuf);
@@ -890,10 +839,8 @@ static void apply_history(void)
     /* Monday of the current local Mon-Sun week (tm_wday: Sunday = 0) */
     struct tm monday = local_date_offset(&today,
         today.tm_wday == 0 ? 6 : today.tm_wday - 1);
-    /* The pushed epoch is the board's ONLY time source, so before the
-     * first push line the clock still reads the epoch — rendering date
-     * labels then would show 1969/1970. Show "--" until the clock is
-     * plausibly synced; values/coverage are clock-independent and stay. */
+    /* pre-first-push-line the clock reads the epoch (1969/1970): show
+     * "--" dates until plausibly synced */
     const bool clock_ok = tmbuf.tm_year + 1900 >= 2020;
 
     /* x-axis labels: every 5th index + the live period */
@@ -959,7 +906,7 @@ static void apply_history(void)
         }
         lv_label_set_text(s_hist_best_date_lbl, buf);
     }
-    /* value labels resize with text: re-run the unit alignment */
+
     lv_obj_align_to(s_hist_total_unit_lbl, s_hist_total_val_lbl,
                     LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
     lv_obj_align_to(s_hist_best_unit_lbl, s_hist_best_val_lbl,
@@ -1115,16 +1062,12 @@ static void build_history_chart_card(lv_obj_t *parent)
 /* ------------------------------------------------------------------ */
 /* clock + entry points                                                */
 /* ------------------------------------------------------------------ */
-/* Applies solar values to the live labels. Called by the 1 Hz coalesce
- * timer only. */
 static void apply_solar(uint32_t watts_now, uint32_t wh_today,
                         uint32_t watts_peak, uint32_t wh_7day,
                         const char *updated)
 {
-    /* 32 covers the longest possible string over the full uint32 range:
-     * "7 Day Yield 4294967.29 kWh" (27) — exact-fit buffers clipped the
-     * unit before (buf[20] with "7 Day Yield 142.73 kWh"), so this is a
-     * class-kill, not another exact fit */
+    /* sized over the full uint32 range: exact-fit buffers clipped the
+     * unit before */
     char buf[32];
     snprintf(buf, sizeof(buf), "%.2f", watts_now / 1000.0);
     lv_label_set_text(s_power_val_lbl, buf);
@@ -1138,9 +1081,8 @@ static void apply_solar(uint32_t watts_now, uint32_t wh_today,
     snprintf(upd, sizeof(upd), "Last updated: %s", updated ? updated : "--:--");
     lv_label_set_text(s_power_upd_lbl, upd);
 
-    /* lv_obj_align_to positions are one-shot: the value labels resize when
-     * their text changes, so re-run the unit alignment every update or the
-     * unit drifts into the digits (seen with kWh at "10.00"). */
+    /* align_to is one-shot: re-run it every update or the unit drifts
+     * into the resized digits */
     lv_obj_align_to(s_power_unit_lbl, s_power_val_lbl,
                     LV_ALIGN_OUT_RIGHT_BOTTOM, 12, -14);
     lv_obj_align_to(s_yield_unit_lbl, s_yield_val_lbl,
@@ -1158,9 +1100,8 @@ static void coalesce_timer_cb(lv_timer_t *)
     strftime(buf, sizeof(buf), "%H:%M:%S", &tmbuf);
     lv_label_set_text(clock_label, buf);
 
-    /* full-refresh RGB: only pay for what is on screen — the hidden
-     * tab's widgets don't dirty anything, and its updates land on the
-     * next switch (select_tab re-applies). The now-line is Solar's. */
+    /* full-refresh RGB: only pay for what is on screen (the hidden
+     * tab's updates re-apply on switch) */
     if (sel_tab == 0) {
         update_now_line();
         if (s_pend_solar.pending) {
@@ -1186,10 +1127,8 @@ static void coalesce_timer_cb(lv_timer_t *)
                 lv_obj_clear_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
         }
         s_pend_link.pending = false;
-        /* a link transition changes what the update view must show
-         * (its Reconnecting... line): re-apply the view under the new
-         * link state so a transfer that is still active updates in the
-         * same frame (the view block runs after this one) */
+        /* a link transition changes the update view's Reconnecting line:
+         * re-apply the view in the same frame */
         s_pend_ota.pending = true;
     }
     if (s_pend_ota.pending) {
@@ -1197,11 +1136,8 @@ static void coalesce_timer_cb(lv_timer_t *)
             if (s_pend_ota.state == DASH_OTA_VIEW_OFF) {
                 lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
             } else {
-                /* REBOOT swaps the title and drops the percent line (the
-                 * image is verified; the restart is the only step left).
-                 * INSTALLING likewise (the flash pass is the only step
-                 * left — and the panel goes dark for it anyway, so the
-                 * state is a one-frame notice rendered just before). */
+                /* REBOOT/INSTALLING: swap the title, drop the percent
+                 * line (the only step left / the panel goes dark anyway) */
                 if (s_pend_ota.state == DASH_OTA_VIEW_REBOOT) {
                     lv_label_set_text(s_ota_title_lbl, "Rebooting");
                     lv_obj_add_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1211,9 +1147,7 @@ static void coalesce_timer_cb(lv_timer_t *)
                     lv_obj_add_flag(s_ota_prog_lbl, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
                 } else {
-                    /* "Updating Firmware: <fw>" — the incoming release
-                     * identity so the operator can read what is arriving
-                     * (plain title when none was recorded) */
+
                     if (s_pend_ota.fw[0] != '\0')
                         lv_label_set_text_fmt(s_ota_title_lbl,
                                               "Updating Firmware: %s",
@@ -1224,11 +1158,8 @@ static void coalesce_timer_cb(lv_timer_t *)
                     char pct[8];
                     snprintf(pct, sizeof(pct), "%u%%", (unsigned)s_pend_ota.pct);
                     lv_label_set_text(s_ota_prog_lbl, pct);
-                    /* Reconnecting... iff the link is down mid-transfer:
-                     * the pill block above already applied this frame's
-                     * link state, so its live flag is current. The
-                     * transfer survives in RAM and resumes from the
-                     * reported offset when the socket relinks. */
+                    /* Reconnecting... iff the link pill is (just applied
+                     * as) visible */
                     if (s_link_pill != nullptr &&
                         !lv_obj_has_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN))
                         lv_obj_clear_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1247,8 +1178,8 @@ void dashboard_ui_init(void)
     lv_obj_t *scr = lv_scr_act();
     lv_obj_set_style_bg_color(scr, background(), 0);
 
-    /* history buffers start as "nothing recorded" — the zero-init would
-     * otherwise read as 30 zero-kWh days until the first push line */
+    /* history buffers start as "nothing recorded" (zero-init would
+     * read as 30 zero-kWh days) */
     for (int i = 0; i < N_HIST_DAYS; i++)  s_hist_days[i] = -1.0f;
     for (int i = 0; i < N_HIST_WEEKS; i++) s_hist_weeks[i] = -1.0f;
 
@@ -1276,22 +1207,13 @@ void dashboard_ui_init(void)
     build_history_summary_cards(panel_history);
     build_history_chart_card(panel_history);
 
-    /* tiny firmware-identity label (spec-ota "Firmware identity on
-     * screen"): the embedded build string, bottom-right, faintest
-     * small font — set once at init (a build constant), zero refresh
-     * cost. Created BEFORE the update view so the view covers it
-     * during a transfer; it reappears on the new image's boot. */
+    /* firmware identity, bottom-right (spec-ota "Firmware identity on
+     * screen"); created before the update view so the view covers it */
     s_fw_lbl = make_label(scr, FW_VERSION_IDENT, FONT_SMALL, text_faint(), 0, 0);
     lv_obj_align(s_fw_lbl, LV_ALIGN_BOTTOM_RIGHT, -8, -4);
 
-    /* --- full-screen "Updating Firmware" view (spec-ota "Board UI",
-     * amended 2026-11-28): while a transfer is in progress the
-     * dashboard yields to this view — static content, no per-second
-     * invalidations — so the panel is never fighting the transfer for
-     * the render path (the live-run showed artifacts when per-second
-     * LVGL redraws competed with radio + flash-write bursts). Opaque
-     * cover over everything; title / percent / Reconnecting labels,
-     * applied only by the 1 Hz coalesce timer. --- */
+    /* --- full-screen "Updating Firmware" view (spec-ota "Board UI"):
+     * static content behind the transfer; applied by the 1 Hz timer --- */
     s_ota_view = lv_obj_create(scr);
     lv_obj_set_size(s_ota_view, 800, 480);
     lv_obj_set_pos(s_ota_view, 0, 0);
@@ -1312,12 +1234,9 @@ void dashboard_ui_init(void)
     lv_obj_add_flag(s_ota_reconn_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
 
-    /* --- install-phase blank (ticket 05): an opaque black cover ABOVE
-     * even the update view, the fallback for boards with no backlight
-     * driver — the commit's flash-erase bus contention must never be
-     * visible (the primary path turns the backlight off instead; see
-     * ota_board.cpp panel_dark). Created LAST so it stacks above
-     * everything; applied immediately by its setter, not coalesced. --- */
+    /* --- install-phase blank (ticket 05): black cover above even the
+     * update view, the fallback for boards without a backlight driver;
+     * created last so it stacks on top, applied immediately --- */
     s_screen_blank = lv_obj_create(scr);
     lv_obj_set_size(s_screen_blank, 800, 480);
     lv_obj_set_pos(s_screen_blank, 0, 0);
@@ -1333,14 +1252,13 @@ void dashboard_ui_init(void)
     lv_timer_create(coalesce_timer_cb, 1000, NULL);
 }
 
-/* switch tabs programmatically (used by the host simulator; harmless on HW) */
+/* used by the host simulator */
 void dashboard_ui_select_tab(int idx)
 {
     if (idx == 0 || idx == 1) select_tab(idx);
 }
 
-/* switch the history chart between Daily (mode=0) and Weekly (mode=1);
- * host simulator / tests — on the device the toggle buttons drive it */
+/* host simulator / tests; the device's toggle buttons drive it */
 void dashboard_ui_set_history_mode(int mode)
 {
     if (mode != 0 && mode != 1) return;
@@ -1349,30 +1267,21 @@ void dashboard_ui_set_history_mode(int mode)
     apply_history();
 }
 
-/* link-state hook from push_client: up=true hides the pill (stream live),
- * up=false shows it. Buffers only — applied by the 1 Hz coalesce timer,
- * so a transition costs no extra frame. Must be called with the LVGL
- * adapter lock held (same contract as dashboard_ui_set_solar). */
+/* link-state hook from push_client; buffers only. Under the adapter lock. */
 void dashboard_ui_set_link(bool up)
 {
     s_pend_link.pending = true;
     s_pend_link.up = up;
 }
 
-/* OTA update-view hook (push_client + the reboot adapter): buffers the
- * view state (DASH_OTA_VIEW_*), percent, and the incoming release
- * identity. Edge-driven from the tick (transfer edges + percent
- * changes, never per-chunk — the wiring layer samples
- * ota_receiver_progress on its tick) and applied by the 1 Hz
- * coalesce timer like every other change. Must be called with the LVGL
- * adapter lock held (same contract as dashboard_ui_set_link). */
+/* OTA update-view hook: buffers state/percent/release identity,
+ * edge-driven from the tick. Under the adapter lock. */
 void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw)
 {
     s_pend_ota.pending = true;
     s_pend_ota.state = state;
     s_pend_ota.pct = pct;
-    /* identities are "<tag>-g<sha7>"; the cap is defensive only — a
-     * longer identity truncates, it can never overflow the buffer */
+    /* cap is defensive only; longer identities truncate */
     if (fw != nullptr) {
         strncpy(s_pend_ota.fw, fw, sizeof(s_pend_ota.fw) - 1);
         s_pend_ota.fw[sizeof(s_pend_ota.fw) - 1] = '\0';
@@ -1381,11 +1290,8 @@ void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw)
     }
 }
 
-/* Install-phase blank hook (ota_board's panel_dark fallback): applies
- * IMMEDIATELY — the caller is about to block the data task through the
- * commit's ~1-minute flash pass, so a coalesce-timer latency would let
- * the first erases land on a lit panel. Must be called with the LVGL
- * adapter lock held. */
+/* install-phase blank hook: applies immediately (coalesce latency would
+ * let the first erases land on a lit panel). Under the adapter lock. */
 void dashboard_ui_set_screen_blank(bool blank)
 {
     if (s_screen_blank == nullptr) return;
@@ -1395,9 +1301,7 @@ void dashboard_ui_set_screen_blank(bool blank)
         lv_obj_add_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* Public setter: buffers only — applied by the 1 Hz coalesce timer, so
- * a push line invalidates the screen at most once per second total.
- * Call under the LVGL adapter lock (see dashboard_ui.h). */
+/* Public setter: buffers only, applied by the 1 Hz coalesce timer. */
 void dashboard_ui_set_solar(uint32_t watts_now, uint32_t wh_today,
                              uint32_t watts_peak, uint32_t wh_7day,
                              const char *updated)

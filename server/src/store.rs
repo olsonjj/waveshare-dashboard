@@ -97,15 +97,12 @@ pub fn load_today(conn: &Connection, date: &str) -> Option<DayState> {
     st.last_wh = last_wh;
     st.last_ts = last_ts;
     st.peak_w = peak_w.max(0) as u32;
-    // Restore the yield card from the last accepted sample so the display
-    // is not blank for the up-to-60 s until the next poll; watts_now and
-    // wh_7day have no safe stand-in and stay 0 until the next poll.
+    // restore the yield card from last_wh (no safe stand-in for the
+    // watts_now/wh_7day cards; those stay 0 until the next poll)
     if last_wh >= 0 {
         st.wh_today = last_wh as u32;
     }
-    // Reconstruct which bucket the last sample landed in so a sample that
-    // arrives in the SAME bucket keeps its live partial (wh_start[b] is
-    // already set) rather than re-seeding.
+    // reconstruct last_bucket so a same-bucket sample keeps its live partial
     st.last_bucket = st
         .wh_start
         .iter()
@@ -138,9 +135,7 @@ pub fn save_today(conn: &Connection, st: &DayState) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Optional retention helper for a future cap: delete rows strictly
-/// older than `cutoff` (keep `cutoff` and later). Production retains
-/// historical rows for `load_history` — nothing calls this today.
+/// Retention helper for a future cap; nothing calls this today.
 pub fn prune_older_than(conn: &Connection, cutoff: &str) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM day WHERE date < ?1", params![cutoff])
 }

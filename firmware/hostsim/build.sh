@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")/.."   # firmware/
 
-CFLAGS="-O1 -DLV_CONF_INCLUDE_SIMPLE -Ihostsim -Ilib -Ilib/lvgl -Isrc -Wno-unused-function"
+CFLAGS="-O1 -DLV_CONF_INCLUDE_SIMPLE -Ihostsim -Ilib -Ilib/lvgl -Isrc -Iinclude -Wno-unused-function"
 LDFLAGS="-L/opt/homebrew/lib -lSDL2 -lm"
 SDL="-I/opt/homebrew/include/SDL2 -I/opt/homebrew/include"
 
@@ -15,7 +15,7 @@ rm -rf hostsim/build/*
 cat > hostsim/compile_one.sh <<'EOS'
 #!/bin/bash
 # usage: compile_one.sh <src.c> <out.o>
-exec clang -c "$1" -O1 -DLV_CONF_INCLUDE_SIMPLE -Ihostsim -Ilib -Ilib/lvgl -Isrc \
+exec clang -c "$1" -O1 -DLV_CONF_INCLUDE_SIMPLE -Ihostsim -Ilib -Ilib/lvgl -Isrc -Iinclude \
     -Wno-unused-function -o "$2"
 EOS
 chmod +x hostsim/compile_one.sh

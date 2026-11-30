@@ -1,25 +1,22 @@
 //! buckets.rs — pure 15-minute bucket accumulator.
 //!
-//! Port of the retired board-side `solar_hist` state machine to 96 buckets
-//! (index = hour*4 + min/15): first-sample-of-bucket seeds the wh baseline,
-//! later samples update the live partial, a straddling sample carries the
-//! baseline across a bucket boundary when it is fresh (gap gate), a stale
-//! gap restarts at the current reading and leaves missed buckets empty,
-//! and the whole day rolls over at local midnight.
+//! Port of the retired board-side `solar_hist` state machine: first
+//! sample of a bucket seeds the wh baseline, later samples update the
+//! live partial, a fresh straddling sample carries the baseline across a
+//! boundary, a stale gap leaves missed buckets empty, and the day rolls
+//! over at local midnight.
 //!
-//! The module is pure and dependency-free: the caller computes the
-//! LOCAL-time parts (`date`, `bucket`) of a sample's epoch — see `clock.rs`
-//! — so every path here is deterministic under test without hardware.
+//! The module is pure: the caller computes the LOCAL-time parts (`date`,
+//! `bucket`) of a sample's epoch — see `clock.rs`.
 
 pub const N_BUCKETS: usize = 96;
 pub const N_HIST_DAYS: usize = 30;
 pub const N_HIST_WEEKS: usize = 26;
 
 /// Straddle-carry freshness gate: the bucket-boundary sample must land
-/// within 3 poll intervals (60 s each) of the previous sample, else the
-/// gap swallows the missed buckets (they stay -1) and the new bucket
-/// starts at the current reading. Direct analog of solar_hist's
-/// `HIST_CARRY_FRESH_S = 900` (3 × 5-min polls).
+/// within 3 poll intervals of the previous sample, else the gap swallows
+/// the missed buckets (they stay -1) and the new bucket starts at the
+/// current reading. Analog of solar_hist's HIST_CARRY_FRESH_S = 900.
 pub const CARRY_FRESH_S: i64 = 180;
 
 /// One Envoy sample: cumulative watt-hours today, current watts, and the
@@ -114,11 +111,9 @@ fn shift_series(src: &[f32], dst: &mut [f32], delta: i64) {
 }
 
 /// Fresh, empty day at `date`: buckets -1, yield/peak zeroed. The 7-day
-/// card is deliberately PRESERVED (the spec resets only `wh_today` and
-/// `watts_peak_today`; the trailing-7-day window changes at most by the
-/// next poll's re-read) — it would otherwise blink 0 for up to 60 s at
-/// midnight. Historical daily/weekly arrays shift to the new date so
-/// yesterday moves cleanly into index 28 at midnight before the first poll.
+/// card is preserved (the spec resets only wh_today/peak; preserving it
+/// avoids a ~60 s blink at midnight) and the daily/weekly history arrays
+/// shift to the new date.
 pub fn rollover(st: &mut DayState, date: &str) {
     let wh_7day = st.wh_7day;
     let old_days = st.history_days_kwh;
@@ -137,10 +132,8 @@ pub fn rollover(st: &mut DayState, date: &str) {
     }
 }
 
-/// Roll over to `date` when it differs from the state's date. Returns
-/// true if a rollover happened. Both the poll path (`apply_sample`) and
-/// the 1-second push tick (so a new day begins clean even before the
-/// first Envoy poll of the morning) go through this single check.
+/// Roll over to `date` when it differs; returns true if one happened.
+/// Called by both `apply_sample` and the 1 s push tick.
 pub fn rollover_if_new_date(st: &mut DayState, date: &str) -> bool {
     if date != st.date {
         rollover(st, date);
@@ -154,15 +147,12 @@ pub fn rollover_if_new_date(st: &mut DayState, date: &str) -> bool {
 /// `hist_apply` at 96-bucket granularity). `date`/`bucket` are the
 /// local-time parts of `sample.now`.
 pub fn apply_sample(st: &mut DayState, s: &Sample, date: &str, bucket: usize) {
-    // local-date rollover (same trigger as solar_hist): the day begins
-    // fresh before the sample is folded in
+    // the day begins fresh before the sample is folded in
     rollover_if_new_date(st, date);
 
-    // Envoy cumulative-counter reset (gateway reboot or a gateway TZ that
-    // doesn't match our local midnight): wh_today goes BACKWARD within the
-    // same local day. Without this, every bucket after the reset computes a
-    // negative kWh (observed: -7.793 at bucket 0). Re-anchor at the reset
-    // reading and clamp the live partial to >= 0.
+    // Envoy cumulative-counter reset within the same local day (gateway
+    // reboot, gateway TZ mismatch): re-anchor instead of rendering
+    // negative bars (observed: -7.793 kWh).
     let reset = st.last_wh >= 0 && (s.wh_today as i64) < st.last_wh;
 
     if bucket as i32 != st.last_bucket {
@@ -172,12 +162,9 @@ pub fn apply_sample(st: &mut DayState, s: &Sample, date: &str, bucket: usize) {
             let p = prev as usize;
             st.kwh[p] = (st.last_wh as f32 - st.wh_start[p]) / 1000.0;
         }
-        // seed the new bucket from the last sample of the old bucket —
-        // but only when the boundary is the adjacent bucket AND the
-        // previous sample is fresh. After a poll outage wider than the
-        // gate, carrying the stale wh would dump all of the missed energy
-        // into this one recovery bar; instead start at the current wh and
-        // the skipped buckets stay -1 (no bar, not a wrong bar).
+        // carry the last wh across the boundary only if adjacent and
+        // fresh (see CARRY_FRESH_S): a wider gap would dump all the missed
+        // energy into one recovery bar — the skipped buckets stay empty.
         let adjacent = (st.last_bucket + 1) as usize % N_BUCKETS == bucket;
         let fresh = st.last_ts > 0 && st.last_ts <= s.now && (s.now - st.last_ts) <= CARRY_FRESH_S;
         st.wh_start[bucket] = if !reset && st.last_wh >= 0 && adjacent && fresh {
@@ -192,8 +179,7 @@ pub fn apply_sample(st: &mut DayState, s: &Sample, date: &str, bucket: usize) {
         st.wh_start[bucket] = s.wh_today as f32;
     }
     if st.wh_start[bucket] >= 0.0 {
-        // live partial (clamped so a reset or reading glitch never renders
-        // a negative bar)
+        // live partial, clamped >= 0 (see the reset comment above)
         st.kwh[bucket] = ((s.wh_today as f32 - st.wh_start[bucket]) / 1000.0).max(0.0);
     }
     st.last_wh = s.wh_today as i64;
@@ -250,23 +236,19 @@ mod tests {
         assert_eq!(st.last_bucket, bk as i32);
 
         apply(&mut st, 6500, 1060, D1, bk);
-        assert_eq!(st.kwh[bk], 1.5); // (6500 - 5000) / 1000
-                                     // no other bucket was touched
+        assert_eq!(st.kwh[bk], 1.5);
         assert_eq!(st.kwh[bk + 1], -1.0);
     }
 
     #[test]
     fn straddle_carry_fresh_boundary() {
         let mut st = DayState::new(D1);
-        let bk = b(10, 3); // 10:45-11:00
+        let bk = b(10, 3);
         apply(&mut st, 5000, 1000, D1, bk);
-        let next = bk + 1; // 11:00-11:15, 60 s later: adjacent and fresh
+        let next = bk + 1; // 60 s later: adjacent and fresh
         apply(&mut st, 6500, 1060, D1, next);
-        // the closed bucket ends at its LAST sample: (5000 - 5000) = 0
         assert_eq!(st.kwh[bk], 0.0);
-        // the new bucket is seeded from the previous sample's wh (5000),
-        // so the straddle energy (5000 -> 6500 across the boundary) lands
-        // in the NEW bucket as its opening live partial
+        // the straddle energy lands in the NEW bucket as its opening partial
         assert_eq!(st.wh_start[next], 5000.0);
         assert_eq!(st.kwh[next], 1.5);
     }
@@ -276,14 +258,13 @@ mod tests {
         let mut st = DayState::new(D1);
         let bk = b(9, 0);
         apply(&mut st, 5000, 1000, D1, bk);
-        // outage: next sample hours later, far beyond the 180 s gate
+        // an outage hours later, far beyond the 180 s gate
         let late = b(12, 0);
         apply(&mut st, 50000, 1000 + 4 * 3600, D1, late);
-        // missed buckets stay -1 (no bar, not a wrong bar)
+        // missed buckets stay -1
         for i in (bk + 1)..late {
             assert_eq!(st.kwh[i], -1.0, "bucket {i}");
         }
-        // the recovery bucket starts at the CURRENT reading: no giant bar
         assert_eq!(st.wh_start[late], 50000.0);
         assert_eq!(st.kwh[late], 0.0);
     }
@@ -295,8 +276,6 @@ mod tests {
         apply(&mut st, 5000, 5000, D1, bk); // last_ts = 5000
         let next = bk + 1;
         apply(&mut st, 6000, 4000, D1, next); // now < last_ts (clock jump)
-                                              // the carry gate requires last_ts <= now; a "future" last sample
-                                              // must not seed the new bucket from it
         assert_eq!(st.wh_start[next], 6000.0);
     }
 
@@ -315,7 +294,7 @@ mod tests {
         assert_eq!(st.date, d2);
         assert_eq!(st.peak_w, 0);
         // the new day's first bucket starts from the new reading
-        assert_eq!(st.kwh[0], 0.0);
+        assert_eq!(st.kwh[0], 0.0);   // starts from the new reading
     }
 
     #[test]
@@ -352,13 +331,12 @@ mod tests {
             b(8, 0),
         );
         assert_eq!(st.peak_w, 500);
-        st.wh_7day = 900_000; // assigned by the poller alongside each sample
+        st.wh_7day = 900_000; // set by the poller
         rollover(&mut st, "2026-11-20");
         assert_eq!(st.peak_w, 0);
         assert_eq!(st.watts_now, 0);
         assert_eq!(st.wh_today, 0);
-        // wh_7day is NOT reset (spec lists only wh_today/peak): it rides
-        // across midnight until the next poll re-reads the Envoy
+        // wh_7day is NOT reset (spec lists only wh_today/peak)
         assert_eq!(st.wh_7day, 900_000);
     }
 
@@ -377,7 +355,7 @@ mod tests {
         );
         assert_eq!(st.watts_now, 2_000);
         assert_eq!(st.wh_today, 12_345);
-        st.wh_7day = 900_000; // served from the same reading; set by the poller
+        st.wh_7day = 900_000; // set by the poller
         assert_eq!(st.wh_7day, 900_000);
     }
 
@@ -394,10 +372,9 @@ mod tests {
     fn envoy_reset_mid_bucket_reanchors_instead_of_going_negative() {
         let mut st = DayState::new(D1);
         let bk = b(11, 0);
-        // Envoy is still counting its own (different-TZ) day
-        apply(&mut st, 7793, 1000, D1, bk);
+        apply(&mut st, 7793, 1000, D1, bk); // the Envoy's own (different-TZ) day
         assert_eq!(st.kwh[bk], 0.0);
-        // counter resets mid-bucket: the -7.793 bug would render here
+        // counter resets mid-bucket (the -7.793 bug)
         apply(&mut st, 0, 1060, D1, bk);
         assert_eq!(st.kwh[bk], 0.0, "reset must re-anchor, not go negative");
         // subsequent samples climb from the reset point
@@ -410,8 +387,7 @@ mod tests {
         let mut st = DayState::new(D1);
         let bk = b(12, 3);
         apply(&mut st, 7793, 1000, D1, bk);
-        // reset lands in the next (adjacent, fresh) bucket: the carry must
-        // be suppressed so the new bucket anchors at the post-reset reading
+        // reset lands in the next (adjacent, fresh) bucket: carry suppressed
         apply(&mut st, 0, 1060, D1, bk + 1);
         assert_eq!(st.wh_start[bk + 1], 0.0);
         assert_eq!(st.kwh[bk + 1], 0.0);

@@ -1,17 +1,7 @@
 /*
  * ota_receiver.cpp — pure OTA receiver state machine (host-testable).
- *
- * Owns the board half of the socket-served update protocol (specs/
- * spec-ota.md): offer → chunk* → complete, with base64 chunks decoded
- * here (self-contained so the decode rules are pinned by host tests),
- * the received offset tracked for in-session resume, the image hash
- * verified before anything is committed, and a reboot requested only
- * through the injected seam after a complete verified image. The
- * image is STAGED in the injected sink during the transfer (ticket 05:
- * per-chunk flash erases starve the panel scanout on the shared
- * Octal-SPI bus) and committed in ONE pass on complete. All board
- * specifics (PSRAM staging, flash commit, SHA-256, restart) arrive via
- * the seams in ota_receiver.h — no Arduino/ESP-IDF includes in here.
+ * See ota_receiver.h; board specifics arrive via the seams, so no
+ * Arduino/ESP-IDF includes belong here.
  */
 #include "ota_receiver.h"
 
@@ -34,9 +24,7 @@ static uint32_t g_size = 0;         /* offered image size                 */
 static uint8_t  g_sha_expect[32];   /* offered digest                     */
 static uint32_t g_received = 0;     /* bytes staged so far = next offset  */
 
-/* Decode scratch. Static, not stack: on the board this runs from the
- * loop() task where a 2 KB stack buffer would eat a third of the stack;
- * a full-size chunk is the normal case, not a corner. */
+/* Static, not stack: 2 KB would eat a third of the loop task's stack. */
 static uint8_t g_chunk[OTA_CHUNK_BINARY_MAX];
 
 static void ota_log(const char* line)
@@ -46,22 +34,14 @@ static void ota_log(const char* line)
 
 /* ---------- transfer-inactivity clock (ticket 06) ----------
  *
- * The last-chunk stamp is NOT moved by the chunk handler: chunks arrive
- * off the socket with no clock of their own, and the decision's
- * granularity is the wiring layer's pump tick (~100 ms on the board),
- * entirely plenty for a decision measured in minutes. One pump tick of
- * lag after a stored chunk is the whole error. */
+ * The chunk handler does not touch the stamp: the decision's granularity
+ * is the pump tick (~100 ms), plenty for a minutes-scale timeout. */
 
-/* A successfully stored chunk (or an accepted offer) arrived since the
- * last pump tick — progress by definition, whatever its age. */
+/* progress since the last pump tick */
 static bool g_progress_since_tick = false;
 
-/* The last stamp, in the CALLER'S millis() domain (the pump's input;
- * this module reads no clock of its own). 0 = awaiting the first stamp:
- * the pump stamps on its first tick after accept — millis() == 0 cannot
- * occur at a real tick on the board (setup is long over). Every age
- * comparison is the wrap-safe unsigned subtraction the module's callers
- * already use. */
+/* Last stamp in the CALLER'S millis() domain; 0 = awaiting the first
+ * stamp. */
 static uint32_t g_last_progress_ms = 0;
 
 /* ---------- base64 ---------- */
@@ -97,8 +77,7 @@ bool ota_base64_decode(const char* in, size_t in_len,
         for (int k = 0; k < 4; k++) {
             char c = in[i + k];
             if (c == '=') {
-                /* '=' is padding, never data: legal only in the final
-                 * group, at positions 2 (then 3 too) or 3 alone. */
+                /* padding: final group only, positions 2+3 or 3 alone */
                 if (i + 4 != in_len || k < 2 || (k == 2 && in[i + 3] != '='))
                     return false;
                 v[k] = 0;
@@ -109,11 +88,8 @@ bool ota_base64_decode(const char* in, size_t in_len,
         }
         uint32_t x = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) |
                      ((uint32_t)v[2] << 6) | (uint32_t)v[3];
-        /* Canonical final group: the bits the padding discards must be
-         * zero. "QR==" decodes to the same byte as "QQ==" but is a
-         * different (non-canonical) spelling — the Rust server's base64
-         * engine rejects those too, so both ends enforce one encoding
-         * per payload. */
+        /* canonical final group: padding-discarded bits must be zero
+         * (the Rust side enforces the same rule) */
         if (i + 4 == in_len) {
             if (in[i + 3] == '=' && (v[2] & 0x03) != 0) return false;
             if (in[i + 2] == '=' && (v[1] & 0x0F) != 0) return false;
@@ -134,11 +110,7 @@ const char* ota_outcome_detail(OtaOutcome outcome)
     case OTA_OK:                    return "";
     case OTA_REJECT_HASH_MISMATCH:  return "hash mismatch";
     case OTA_REJECT_TRUNCATED:      return "truncated image";
-    /* covers both raise sites honestly: a staging begin/store failure
-     * never touched flash, a commit failure is the flash pass itself —
-     * the owner reads this in the server log, so it must not point at
-     * flash when the staging buffer failed (the enum and wire shape
-     * are unchanged; one wording per outcome) */
+    /* one wording per outcome, honest about both raise sites */
     case OTA_REJECT_WRITE_ERROR:    return "staging or flash write failed";
     case OTA_REJECT_BAD_OFFSET:    return "unexpected chunk offset";
     case OTA_REJECT_MALFORMED_CHUNK:return "malformed chunk";
@@ -188,19 +160,13 @@ static void reject_and_abort(void)
 void ota_receiver_init(OtaStagingSink* sink, OtaSha256* sha,
                        OtaReboot* reboot, OtaLog log)
 {
-    /* A re-init must not strand a half-written state — including the
-     * sink's staging buffer (a multi-MB PSRAM allocation on the board):
-     * a transfer left active by the previous binding is freed before
-     * rebinding. Board-unreachable today (init runs once at boot,
-     * before any socket exists), but the fix is one line and the
-     * stranding it prevents would hold the receiver's single largest
-     * allocation until the next begin/abort. */
+    /* a re-init must not strand a staged buffer */
     if (g_active && g_sink != nullptr) g_sink->abort();
     g_sink = sink;
     g_sha = sha;
     g_reboot = reboot;
     g_log = log;
-    g_active = false;   /* a re-init must not strand a half-written state */
+    g_active = false;
     g_received = 0;
     g_progress_since_tick = false;
     g_last_progress_ms = 0;
@@ -208,9 +174,6 @@ void ota_receiver_init(OtaStagingSink* sink, OtaSha256* sha,
 
 bool ota_receiver_resume(const char** fw, uint32_t* offset)
 {
-    /* Also the pre-init path on the board (push_client's hello): a
-     * receiver that never accepted an offer has nothing to resume, and
-     * the seams are only touched once one is. */
     if (!g_active) return false;
     if (fw != nullptr) *fw = g_fw;
     if (offset != nullptr) *offset = g_received;
@@ -229,9 +192,7 @@ OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
                               const char* sha256_hex)
 {
     if (g_sink == nullptr || g_sha == nullptr || g_reboot == nullptr) {
-        /* seams not bound (offer before init): a wiring-order error, not
-         * a wire condition — say so rather than misreporting "no
-         * transfer" on the ota_status line */
+        /* seams not bound: a wiring-order error, not a wire condition */
         return OTA_REJECT_NOT_READY;
     }
 
@@ -245,11 +206,8 @@ OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
         return OTA_REJECT_MALFORMED_OFFER;
     }
 
-    /* Capacity guard UP FRONT (ticket 05): an offer the sink can never
-     * hold must reject before a transfer starts — discovering it after
-     * a full multi-minute transfer wastes the whole radio window. The
-     * board sink's capacity already folds in the OTA slot size (and its
-     * own PSRAM headroom margin), so one compare covers both bounds. */
+    /* capacity guard up front: a too-large offer must not consume a
+     * multi-minute transfer before being discovered */
     if (size > g_sink->capacity()) {
         ota_log("[ota] image too large for the staging sink — rejected");
         return OTA_REJECT_TOO_LARGE;
@@ -278,12 +236,9 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
         return OTA_REJECT_NO_TRANSFER;
     }
 
-    /* Decode into module scratch; any bad length/char/oversized payload
-     * rejects the chunk WITHOUT touching the transfer (the server can
-     * still continue from the last acked offset). A zero-length chunk
-     * is malformed the same way: it is never a legitimate wire message,
-     * and accepting it would write nothing yet ack "progress", stalling
-     * the server's ack window for zero bytes. */
+    /* decode into module scratch; bad input rejects without touching
+     * the transfer (a zero-length chunk would ack "progress" for zero
+     * bytes and stall the server's window) */
     size_t decoded = 0;
     if (!ota_base64_decode(b64, b64 == nullptr ? 0 : strlen(b64),
                            g_chunk, sizeof(g_chunk), &decoded) ||
@@ -298,12 +253,8 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
         return OTA_REJECT_BAD_OFFSET;
     }
 
-    /* A staging failure is terminal: the staged stream no longer
-     * matches the digest stream, so abort and drop the in-RAM state
-     * entirely. (Cannot happen from overflow — capacity was validated
-     * at begin and the per-chunk size check above — but an allocation
-     * gone bad underneath us must still end the transfer, not corrupt
-     * it.) */
+    /* a staging failure is terminal: the staged stream no longer
+     * matches the digest stream */
     if (!g_sink->store(g_chunk, decoded)) {
         ota_log("[ota] staging store failed — transfer aborted");
         reject_and_abort();
@@ -312,18 +263,15 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
 
     g_sha->update(g_chunk, decoded);
     g_received += (uint32_t)decoded;
-    g_progress_since_tick = true;   /* real progress: the stall clock re-arms */
+    g_progress_since_tick = true;
     if (ack_offset != nullptr) *ack_offset = g_received;
     return OTA_OK;
 }
 
 bool ota_receiver_transfer_tick(uint32_t now_ms)
 {
-    /* A stored chunk (or accepted offer) since the last tick: that is
-     * the progress proof, whatever its absolute age — re-stamp and hold.
-     * Covers the stalled-but-reconnecting case: chunks that flow again
-     * after any reconnect ladder, however long THAT was, keep the
-     * transfer alive; only chunk-silence across the whole window does. */
+    /* progress since the last tick: re-stamp and hold (covers the
+     * stalled-but-reconnecting reconnect ladder case) */
     if (g_progress_since_tick) {
         g_progress_since_tick = false;
         g_last_progress_ms = now_ms;
@@ -332,11 +280,8 @@ bool ota_receiver_transfer_tick(uint32_t now_ms)
     if (!g_active) return false;
     if (now_ms - g_last_progress_ms < OTA_TRANSFER_STALL_MS) return false;
 
-    /* Boundary: a transfer silent >= OTA_TRANSFER_STALL_MS is dead — a
-     * gone server (or a server that will never resume it). No log here:
-     * the wiring layer owns the user-facing line (log + the dashboard
-     * restore its view sampling performs the same tick); this side's job
-     * is only the terminal cleanup the sink's PSRAM needs. */
+    /* quiet past the window is a gone server; the wiring layer owns the
+     * log — this side only does the terminal cleanup */
     reject_and_abort();
     return true;
 }
@@ -366,20 +311,16 @@ OtaOutcome ota_receiver_complete(void)
         return OTA_REJECT_HASH_MISMATCH;
     }
 
-    /* Verified: the ONE deliberate flash pass of the whole transfer
-     * (ticket 05). This blocks the board's data task for the install
-     * (~950 sector erases, 40-60 s on this hardware) — by design, and
-     * made invisible by the board sink's dark-panel install phase. A
-     * failure here rejects with NO reboot: nothing was committed, so
-     * the running firmware stays the bootable one. */
+    /* the ONE flash pass (ticket 05): blocks the data task for the
+     * install, made invisible by the dark-panel install phase. A
+     * failure rejects with no reboot: nothing was committed. */
     if (!g_sink->commit()) {
         ota_log("[ota] flash commit failed — rejected");
         reject_and_abort();
         return OTA_REJECT_WRITE_ERROR;
     }
 
-    /* Success: state cleared before the reboot request so nothing can
-     * resume a transfer whose image is already committed. */
+    /* state cleared before the reboot flag */
     g_active = false;
     g_received = 0;
     g_progress_since_tick = false;
