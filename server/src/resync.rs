@@ -73,25 +73,27 @@ pub fn resolve(
     };
     Ok(match target {
         ResyncTarget::From { from } => {
-            // latest local day, but never before `from`
-            // latest local day, but never before `from`
-            let upper = range()?.and_then(|(_, max)| parse_date(&max));
-            Some((*from, upper.map_or(*from, |d| d.max(*from))))
+            // latest local day, but never before `from`; an unparsable key
+            // fails loudly like the `Full` branch — keys are always the
+            // server's own ISO dates, anything else is local corruption
+            let upper = range()?
+                .and_then(|(_, max)| parse_date(&max))
+                .ok_or_else(|| range_not_parsable())?
+                .max(*from);
+            Some((*from, upper))
         }
         ResyncTarget::Full => match range()? {
             None => None,
             Some((min, max)) => match (parse_date(&min), parse_date(&max)) {
                 (Some(min), Some(max)) => Some((min, max)),
-                // keys are always the server's own ISO dates; anything else
-                // is local corruption worth failing loudly on
-                _ => {
-                    return Err(format!(
-                        "local `day` key is not YYYY-MM-DD: {min} / {max}"
-                    ))
-                }
+                _ => return Err(range_not_parsable()),
             },
         },
     })
+}
+
+fn range_not_parsable() -> String {
+    String::from("local `day` key is not YYYY-MM-DD — local corruption")
 }
 
 /// Walk `[start, end]` calendar days: one pusher-shaped batch per
