@@ -3,8 +3,9 @@
 // Unauthenticated, inclusive date-range read of the same rows POST /ingest
 // stores. Dates are VERBATIM "YYYY-MM-DD" text end to end (the text range
 // filter compares lexicographically = chronologically; nothing is parsed or
-// re-derived). ONE query — the LEFT JOIN recorded in the migration header
-// (db/migrations/0001_history.sql) — returns bucket rows with the day
+// re-derived). ONE statement — the LEFT JOIN recorded in the migration
+// header, plus a UNION arm for day-only dates (history_day rows with zero
+// bucket rows survive the read) — returns bucket rows with the day
 // sidecar in a single round-trip; the JSON envelope echoes the ingest
 // contract (v: 1; the same rows[]/days[] field shapes).
 import { getSql } from './db.ts'
@@ -62,14 +63,23 @@ export async function historyReport(from: string, to: string): Promise<{ status:
   const sql = getSql()
   if (!sql) return { status: 503, body: { error: 'database unconfigured' } }
   try {
-    // The single documented query (see the migration header): bucket rows
-    // with day-metadata in one LEFT JOIN, filtered by verbatim text compare.
+    // The single documented query, extended with a second arm: bucket rows
+    // with day-metadata in one LEFT JOIN (see the migration header), PLUS
+    // day-only dates — a date known to history_day with zero bucket rows
+    // (the pusher emits metadata-only batches for fully-empty days, and
+    // resync backfills them; the read must not lose that metadata).
     const joined = await sql`
-      SELECT b.date, b.bucket_idx, b.kwh, b.wh_start, d.peak_w, d.last_wh, d.last_ts
-        FROM history_bucket b
-        LEFT JOIN history_day d USING (date)
-       WHERE b.date >= ${from} AND b.date <= ${to}
-       ORDER BY b.date, b.bucket_idx`
+      SELECT date, bucket_idx, kwh, wh_start, peak_w, last_wh, last_ts, day_only
+        FROM (SELECT b.date, b.bucket_idx, b.kwh, b.wh_start, d.peak_w, d.last_wh, d.last_ts, false AS day_only
+               FROM history_bucket b
+               LEFT JOIN history_day d USING (date)
+              WHERE b.date >= ${from} AND b.date <= ${to}
+              UNION ALL
+              SELECT d.date, NULL::smallint, NULL, NULL, d.peak_w, d.last_wh, d.last_ts, true
+                FROM history_day d
+               WHERE d.date >= ${from} AND d.date <= ${to}
+                 AND NOT EXISTS (SELECT 1 FROM history_bucket b WHERE b.date = d.date)) t
+       ORDER BY date, bucket_idx`
     // last_ts is BIGINT: postgres.js types it as string — widen to number
     // (epoch seconds ≪ 2^53, lossless) to mirror the ingest contract shape.
     const rowOf = (r: (typeof joined)[number]): HistoryDay => ({
@@ -82,10 +92,14 @@ export async function historyReport(from: string, to: string): Promise<{ status:
     const days: HistoryDay[] = []
     const seenDates = new Set<string>()
     for (const r of joined) {
-      rows.push({ date: r.date, bucket_idx: r.bucket_idx, kwh: r.kwh, wh_start: r.wh_start })
       if (!seenDates.has(r.date)) {
         seenDates.add(r.date)
         days.push(rowOf(r))
+      }
+      // day-only rows carry no bucket data (day_only from the UNION arm):
+      // they contribute to days[] but never to rows[].
+      if (!r.day_only) {
+        rows.push({ date: r.date, bucket_idx: r.bucket_idx, kwh: r.kwh, wh_start: r.wh_start })
       }
     }
     return { status: 200, body: { v: 1, from, to, rows, days } }

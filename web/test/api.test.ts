@@ -117,14 +117,49 @@ test('ingest with a wrong token is rejected (c)', async () => {
   assert.equal(res.status, 401)
 })
 
-test('metadata-only push (rows: []) is valid steady-state ingest', async () => {
-  const res = await ingest({ v: 1, rows: [], days: [{ date: '2026-10-03', peak_w: 4100, last_wh: 52000, last_ts: 1795216000 }] })
+test('a day-only push (rows: [], fresh date) keeps its metadata readable (a)', async () => {
+  // 2026-10-04 has NO bucket rows anywhere: the pusher can emit an entirely
+  // empty day as a metadata-only batch (remote_push.rs bucket_row returns
+  // None for all-null slots), and resync backfills such days — the read
+  // must surface that day metadata even with zero bucket rows.
+  const res = await ingest({
+    v: 1,
+    rows: [],
+    days: [{ date: '2026-10-04', peak_w: 4100, last_wh: 52000, last_ts: 1795216000 }],
+  })
   assert.equal(res.status, 200)
-  const read = await history('?from=2026-10-03&to=2026-10-03')
+  const read = await history('?from=2026-10-04&to=2026-10-04')
+  assert.equal(read.status, 200)
   const body = (await read.json()) as HistoryBody
+  assert.deepEqual(body.rows, [], 'no bucket rows exist for a day-only date')
   assert.deepEqual(body.days, [
-    { date: '2026-10-03', peak_w: 4100, last_wh: 52000, last_ts: 1795216000 },
+    { date: '2026-10-04', peak_w: 4100, last_wh: 52000, last_ts: 1795216000 },
   ])
+  // a range spanning both kinds of dates keeps days[] complete and ordered
+  const both = await history('?from=2026-10-01&to=2026-10-04')
+  const bothBody = (await both.json()) as HistoryBody
+  assert.equal(bothBody.days.length, 4)
+  assert.deepEqual(bothBody.days.at(-1), {
+    date: '2026-10-04',
+    peak_w: 4100,
+    last_wh: 52000,
+    last_ts: 1795216000,
+  })
+  assert.ok(!bothBody.rows.some((r) => r.date === '2026-10-04'))
+  // a subsequent bucket row for the now-known date still reads normally
+  const res2 = await ingest({
+    v: 1,
+    rows: [{ date: '2026-10-04', bucket_idx: 0, kwh: 0.1, wh_start: 52000 }],
+    days: [{ date: '2026-10-04', peak_w: 4100, last_wh: 52000, last_ts: 1795216000 }],
+  })
+  assert.equal(res2.status, 200)
+  const read2 = await history('?from=2026-10-04&to=2026-10-04')
+  const body2 = (await read2.json()) as HistoryBody
+  assert.deepEqual(body2.rows, [
+    { date: '2026-10-04', bucket_idx: 0, kwh: 0.1, wh_start: 52000 },
+  ])
+  assert.deepEqual(body2.days, [body2.days[0]])
+  assert.equal(body2.days.length, 1, 'the day appears exactly once, not doubled')
 })
 
 test('history range filtering is inclusive and only returns the requested dates (d)', async () => {
