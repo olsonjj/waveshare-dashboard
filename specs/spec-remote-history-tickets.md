@@ -90,9 +90,11 @@ curl recipe).
   covers: roundtrip (ingest → history returns what was pushed),
   duplicate upsert, auth rejection, range filtering and cap.
   *(Disposable Docker Postgres; production Neon never test-targeted.)*
-- [ ] Endpoints are live on the deployed instance (not only passing
-  locally). *(Pending: `INGEST_TOKEN` set in Vercel + redeploy —
-  see PR #26 'Operator steps at merge'.)*
+- [x] Endpoints are live on the deployed instance (not only passing
+  locally). *(Verified live on `web-sepia-ten-22.vercel.app` 2026-11-30:
+  401 without/wrong token → 200 ingest → exact roundtrip read (sentinels
+  + NULLs verbatim) → duplicate ingest no-doubling → test rows deleted
+  from production Neon.)*
 
 ## 03: Rust remote-pusher on the 60 s poll loop
 
@@ -175,16 +177,25 @@ history is durable off-box and the MVP is demoable end to end.
 
 **Blocked by:** 02 (Remote API surface) + 04 (Local resync command)
 
-**Status:** ready-for-agent
+**Status:** done — merged via PR #27; cutover executed 2026-11-30 (see
+NOTES.md "ticket 05 CLOSED")
 
-- [ ] Server env (real remote URL + token) is configured on the host;
+- [x] Server env (real remote URL + token) is configured on the host;
   the steady-state pusher is observed pushing to the deployed remote.
-- [ ] `resync --full` has run against production; total remote row
-  count matches the sum over local `day` rows.
-- [ ] The manual checklist (PR comment) walks: pick N sample dates, diff
+  *(Detached relaunch with REMOTE_URL/PUSH_TOKEN; every 60 s poll pushes
+  the 1 new bucket row, 1 attempt each.)*
+- [x] `resync --full` has run against production; total remote row
+  count matches the sum over local `day` rows. *(3 days, 239 rows,
+  0 failed.)*
+- [x] The manual checklist (PR comment) walks: pick N sample dates, diff
   each `GET /history` range against local values, confirm identical.
-- [ ] The board is unaffected during normal operation with the pusher
+  *(N = all 3 local days — full population: row counts, every bucket
+  value, day meta ALL IDENTICAL.)*
+- [x] The board is unaffected during normal operation with the pusher
   live (1 s feed cadence unchanged on-device or in serial log).
-- [ ] Deployment state is recorded: Vercel project name, env var names,
+  *(No relay-feed gaps > 5 s across the cutover; board reconnected and
+  OTA-current.)*
+- [x] Deployment state is recorded: Vercel project name, env var names,
   where the token lives (host env), and the resync invocation used —
-  enough for a future runbook entry in the spec or NOTES.
+  enough for a future runbook entry in the spec or NOTES. *(NOTES.md
+  "ticket 05 CLOSED" entry.)*

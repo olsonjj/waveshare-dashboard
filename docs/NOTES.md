@@ -745,3 +745,50 @@ So it is not silently lost before tickets 02/05:
 - **Not yet configured (by design)**: ingest token + `REMOTE_URL`/`PUSH_TOKEN`
   on the Mac host — that is ticket 02 (endpoint) + ticket 05 (cutover); the
   Rust pusher logs-disabled until then.
+
+## 2026-11-30: ticket 05 CLOSED — cutover complete, remote history live and verified
+
+The full arc is now production-real: the Mac server pushes to the deployed
+remote every 60 s poll, `resync --full` backfilled all local days, and the
+local-vs-remote diff checklist passed day-for-day.
+
+- **Cutover sequence (one session, verified at each step)**: killed the
+  env-less server (pid 16141, was interactive in a terminal) → relaunched
+  detached (`nohup target/debug/solar-push-server >> server/data/
+  console-cutover-2026-11-30.log 2>&1 &`, pid 20508) with
+  `REMOTE_URL=https://web-sepia-ten-22.vercel.app` and `PUSH_TOKEN=<ingest
+  token, same value the web side carries as INGEST_TOKEN>` in the process
+  env. First poll pushed today's 61 bucket rows in one attempt (~409 ms).
+- **Steady-state observed**: each 60 s poll pushes the 1 newly-completed
+  bucket row (`[poll] … [remote] pushed 1 row(s) for 2026-11-30`,
+  ~230–260 ms, 1 attempt). Board stayed connected throughout — the 1 s
+  feed relay log showed no gaps > 5 s across the whole cutover window.
+- **`resync --full`**: scanned 3 local days (2026-11-28/29/30), pushed 239
+  rows total (86/92/61), 0 skipped, 0 failed, every batch 1 attempt. The
+  backfill is idempotent (re-pushed today's full day with no remote diff).
+- **Diff checklist (ticket-05 verification script, python3 + stdlib)**:
+  for every local `day` row, decoded `kwh_15m`/`wh_start` blobs
+  (96 × f32 LE, −1 = unset) including the f32→JSON quantization the Rust
+  side performs, and compared against `GET /history` per date: row counts
+  equal, every bucket equal, day metadata (`peak_w`/`last_wh`/`last_ts`)
+  exact. Result: **ALL IDENTICAL, 3/3 days**.
+- **Live-instance endpoint verification (ticket 02's last box)**: on the
+  production domain — 401 without/wrong token → 200 ingest → exact
+  roundtrip read (NULLs + `-1`/`0` sentinels verbatim) → duplicate ingest
+  no-doubling → synthetic test date (2099-12-31) deleted from production
+  Neon afterwards, reads empty.
+- **Where things live (future-runbook summary)**: Vercel project
+  `waveshare-solar` (owner john37); env `INGEST_TOKEN` (Production +
+  Preview) on Vercel; the same secret as `PUSH_TOKEN` in the Mac server's
+  launch env (not in any file); production Neon = `neon-fuchsia-flower`
+  (us-east-1); resync invocation `target/debug/solar-push-server resync
+  --full` (cwd `server/`, needs `REMOTE_URL`/`PUSH_TOKEN` in env).
+- **Launch posture note**: the server is now a detached nohup process,
+  not a terminal job. On Mac reboot it must be relaunched with the env
+  set (candidate for a launchd plist later — not done here).
+- **Observed, out of scope**: the long-running `relay/solar_relay.py`
+  process (pid 85518) survived yesterday's repo reorg that deleted its
+  directory — it logs a sampler error every minute (16k+ so far,
+  `solar_history.json.tmp` write failure) while its in-memory 1 s feed
+  continues fine. Candidate cleanup: kill the stale process (the board
+  now feeds from the Rust server on :8421 directly) — owner's call.
