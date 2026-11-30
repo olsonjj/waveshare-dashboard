@@ -10,6 +10,8 @@
  *
  * Periodic work on this board, in full:
  *   - LVGL tick timer (framework) + render/flush of invalidated regions
+ *   - task-WDT feed (1/loop tick — ticket 07: loopTask is the feeder;
+ *     a hang/starve that blocks or starves it trips the 120 s WDT)
  *   - clock label (1 s), chart now-line (1 s)           [dashboard_ui]
  *   - push stream: read+parse one ~900 B JSON line, update labels/bars,
  *     small redraw + flush (1 s)                        [push_client]
@@ -19,9 +21,11 @@
 #include <Arduino.h>
 #include <esp_display_panel.hpp>
 #include <esp_err.h>
+#include <esp_task_wdt.h>
 
 #include <lvgl.h>
 
+#include "boot_watchdog.h"
 #include "esp_lv_adapter_arduino.h"
 #include "dashboard_ui.h"
 #include "fw_version.h"
@@ -42,10 +46,41 @@ static const char *TZ_PACIFIC = "PST8PDT,M3.2.0,M11.1.0";
 
 void setup()
 {
+    /* FIRST thing (ticket 07): arm the task watchdog before anything
+     * that can plausibly hang — the earlier it arms, the narrower the
+     * uncovered window (the vendor sdkconfig already initialized the
+     * TWDT at boot with CONFIG_ESP_TASK_WDT_INIT=y and 5 s timeout,
+     * so this is a RECONFIGURE, not an init; the field-by-field init
+     * form is the vendored IDF5 esp_task_wdt.h's C-compatible shape,
+     * used instead of a designated-initializer expression to stay
+     * valid under both C standards and C++).
+     * 120 s clears ticket 05's commit dark-minute (<= 60 s, during
+     * which the loop task blocks and cannot feed the TWDT — the
+     * boot_watchdog.h constants pin that headroom by construction).
+     * idle_core_mask matches the shipped idle posture (CPU0-only,
+     * CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y) — whichever way the
+     * vendored prebuilt reconfigure applies the field, the posture is
+     * the post-call state we intend (review note 2026-11-30); trigger_panic turns
+     * a trip into a real reset. ESP_ERROR_CHECK (the file's idiom for
+     * framework calls it must not skip silently) means an arming
+     * failure aborts — which for a pending-verify image is the safe
+     * bias: the reset rolls it back rather than leaving it unwatched. */
+    esp_task_wdt_config_t wdt_cfg;
+    wdt_cfg.timeout_ms = BOOT_WDT_TIMEOUT_MS;
+    wdt_cfg.idle_core_mask = (1 << 0);
+    wdt_cfg.trigger_panic = true;
+    ESP_ERROR_CHECK(esp_task_wdt_reconfigure(&wdt_cfg));
+    /* setup() runs inside loopTask — subscribe it as the feeder (the
+     * Arduino core does NOT subscribe loopTask by default; its own
+     * feeds are gated behind enableLoopWDT(), which this replaces) */
+    ESP_ERROR_CHECK(esp_task_wdt_add(xTaskGetCurrentTaskHandle()));
+
     /* 4 KB TX ring + 921600 baud: Serial.print() never spin-waits on the
      * 128-byte HW FIFO (see NOTES.md serial hardening rationale) */
     Serial.setTxBufferSize(4096);
     Serial.begin(921600);
+    Serial.printf("[wdt] armed — task WDT %d s, panic on, loopTask + idle-CPU0 subscribed\n",
+                  BOOT_WDT_TIMEOUT_S);
     Serial.println("solar dashboard start");
     /* release identity (generated pre-build; spec-ota): boot log + the
      * hello line are the two places a build announces itself */
@@ -132,6 +167,10 @@ void setup()
 void loop()
 {
     static uint32_t n = 0;
+    /* feed the task watchdog (ticket 07) — once per tick, ahead of
+     * everything; the commit dark-minute blocks below this line for up
+     * to 60 s, inside the 120 s budget the arming set */
+    esp_task_wdt_reset();
     /* LVGL runs in the adapter's own task; don't touch it from here */
 #ifndef DBG1_NO_WIFI
     push_client_tick();

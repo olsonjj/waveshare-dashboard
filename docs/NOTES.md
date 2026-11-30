@@ -628,3 +628,48 @@ tagged IDF release + arduino-esp32 3.3.13+ ship the fix) in
 from the 11-18 handoff are moot. Side effect: this closes the Step 1
 PERFORMANCE.md follow-up "eyeball the panel" — the residual risk it
 worried about is the bug that no longer exists.
+
+## 2026-11-30: Boot watchdog (ticket 07) — scope decision
+
+The ticket-07 task watchdog watches **process liveness, not rendering**:
+
+- It trips on anything that blocks the loop task (the feeder) — hang in
+  `setup()`, wedged Wi-Fi/stack call, mutex wait, `while(true) delay()` —
+  and on **core-0 CPU starvation** (an idle-subscribed task starves the
+  core-0 idle; the Arduino core ships `CHECK_IDLE_TASK_CPU0=y`, panic on).
+  A core-1 starver/hang is caught only because the loopTask itself is
+  (newly) WDT-subscribed and misses its feeds.
+- It does **NOT** catch a frozen render path (LVGL task or RGB scanout DMA
+  wedged while the loop keeps ticking at 10 Hz — the WDT stays fed and the
+  screen stays frozen). There is no GPU; the display pipeline feeds itself.
+  That class stays the job of the app-level machinery (15 s staleness
+  watchdog, 3 min transfer-stall abort), which recovers the connection but
+  never resets the board. Feed-from-the-render-path would convert it to a
+  display-liveness watchdog — out of scope for ticket 07.
+- **Latency trade-off (review 2026-11-30, recorded honestly):** the TWDT is
+  ONE instance with ONE timeout — reconfiguring 5 s → 120 s slows
+  *everything* it covers, including the vendor's core-0 idle starvation
+  trip. Core-0 detection latency moves 5 s → 120 s (unavoidable without
+  restructuring ticket 05's commit path, which the ticket rejected in
+  favor of the generous timeout).
+- **Deliberate semantic change to the setup() failure spin-loops:**
+  main.cpp's `while(true){delay(1000);}` handlers for board-init/LCD
+  failure used to sit forever; now they WDT-reset after 120 s — a
+  self-retry cycle for a VALID image, and (safe bias) a rollback for a
+  pending-verify one. Called out deliberately, not left a side effect.
+### Drill PASSED on hardware (2026-11-30, same day): both ticket-07 gates
+
+The next-session drill ran same-day, hands-free, twice:
+- **Automated recovery**: poison `brokenx2-wdt-gca84ecf` → hang →
+  task_wdt trip naming `loopTask (CPU 1)` at **119 s** (twice, 119 s
+  both cycles) → pending boot 2 → CRC-corrupt → previous slot boots
+  healthy. No manual power-cycle. Timeline: docs/drill-2026-11-30-watchdog-take.md.
+- **No false trips end-to-end** (the PR's second hardware gate):
+  ~104 s paced transfer + dark commit (measured ~7 s; the "~1 min" in
+  ota_board.cpp's prose is conservative) + reboot + the designed 60 s
+  self-validation → `pending marker cleared`. Board ended running the
+  PR build (`v1.2.9-g17fcd98`), VALID, server current.
+Hazard recorded in the drill doc: while the server still offers the
+poison tag, the rollback's healthy hello re-offers the poison — the
+drill swapped the tag to a healthy cached release; the same dynamics
+apply to production tag flips.
