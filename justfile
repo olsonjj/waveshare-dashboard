@@ -1,8 +1,18 @@
 # Solar dashboard tasks. The host service is Rust (server/), the board
 # firmware is PlatformIO (firmware/). See README.md for the architecture.
 
+# Load the gitignored root .env into every recipe's env (no-op if absent).
+# This is how `just run` picks up REMOTE_URL/PUSH_TOKEN for the remote
+# history pusher — set them once in .env, then plain `just run` is the
+# complete launch posture.
+set dotenv-load := true
+
 # Run the push server (Ctrl-C to stop). Requires server/config.toml.
+# With root .env present, the remote-history pusher is live; without it,
+# the pusher logs "remote history push disabled" and everything else is
+# unaffected (board serving, OTA, SQLite).
 run:
+    @sh -c '[ -f .env ] || echo "[just] no root .env — remote-history pusher will stay disabled (see justfile header)"'
     cd server && cargo run
 
 # Compile-check + build the server (debug).
