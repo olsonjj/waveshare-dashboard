@@ -63,6 +63,17 @@ void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
                               uint32_t last_line_ms);
 
 /**
+ * Transfer-inactivity pump (ticket 06). Call from push_client_tick —
+ * exactly like the selfcheck pump above: the pure receiver decides on
+ * the injected millis(), and this adapter only logs the abort (the
+ * update view's own per-tick sampling drops back to the dashboard the
+ * same tick, since the receiver just went idle). Internally a no-op
+ * unless a transfer is active — a RAM-flag early-out plus one compare
+ * per tick in the steady state.
+ */
+void ota_board_transfer_tick(void);
+
+/**
  * Execute a pending verified-image reboot (the receiver's reboot seam
  * only flags it; the actual notice + ESP.restart happen here, on the
  * tick after the done status line has gone out). No-op unless the

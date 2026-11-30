@@ -18,6 +18,17 @@
  * the hello line reports the offset; a reboot mid-transfer restarts from
  * byte zero in the next session.
  *
+ * A transfer that stops making PROGRESS is also the receiver's business
+ * (ticket 06): the wiring layer pumps ota_receiver_transfer_tick() from
+ * the push tick and a quiet transfer older than OTA_TRANSFER_STALL_MS is
+ * aborted there (sink freed, resume state dropped) — the incident this
+ * kills is a server that died mid-transfer leaving the board holding a
+ * staged partial and a frozen update view forever (only a power-cycle
+ * recovered it; the 1 s screen stream kept every other watchdog fed).
+ * The wiring layer samples the pump's return value and logs the abort
+ * + dashboard restore; the decision itself is pure, so the boundary is
+ * pinned by the native harness.
+ *
  * NOT wired to the socket here: the wiring layer parses the ota lines
  * (ArduinoJson on the board), calls these handlers with the fields, and
  * formats the ota_ack/ota_status replies — keeping this module free of
@@ -34,6 +45,25 @@
  * push_client's 4096-byte line buffer with headroom. Defined here so
  * the server ticket has one authority to match. */
 #define OTA_CHUNK_BINARY_MAX 2048
+
+/* Transfer-inactivity timeout (ticket 06): a staged transfer that goes
+ * this long without a successfully stored chunk is aborted (sink freed,
+ * resume state dropped, the update view falls back to the dashboard).
+ * THREE minutes, measured from the last stored chunk: long enough to
+ * absorb the board's whole reconnect ladder — the 15 s stream-staleness
+ * watchdog, the 10 s socket-retry cadence and its 10 s connect timeout,
+ * and the early Wi-Fi backoff steps (15 s, 45 s, 120 s; a mid-transfer
+ * Wi-Fi blip that reconnects within any of those keeps its transfer) —
+ * plus a slow ack window many times over; yet minutes, not forever, is
+ * exactly the point of the fix (the incident it answers froze the view
+ * INDEFINITELY). Beyond the ladder a longer quiet gap is a gone server,
+ * not a reconnecting one: keeping a staged partial for a release no
+ * server will serve again only pins ~2 MB of PSRAM and the screen. A
+ * server that DOES re-offer after an abort starts the transfer fresh
+ * from byte 0 — a multi-MB re-transfer is the honest cost of a gone
+ * transfer, and short of keeping flash state (retired by design, RAM
+ * only) there is no cheaper place to pay it. */
+#define OTA_TRANSFER_STALL_MS 3UL * 60UL * 1000UL
 
 /* Staging sink seam (ticket 05, amended 2026-11-29 after owner
  * device validation): the incoming image is STAGED in memory during
@@ -155,6 +185,18 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
  * (including a commit failure) aborts the transfer (sink.abort, buffer
  * freed) and clears state, leaving the running firmware untouched. */
 OtaOutcome ota_receiver_complete(void);
+
+/* Transfer-inactivity pump (ticket 06): call from the wiring layer's
+ * periodic tick with the current millis(). A transfer that has now gone
+ * OTA_TRANSFER_STALL_MS or longer without a stored chunk is aborted
+ * here (sink abort, resume state cleared) and the pump returns TRUE
+ * once for that abort — the wiring layer samples the return to log the
+ * event (“dashboard restored”: the update view's own sampling drops it
+ * the same tick, since the receiver just went idle). Returns false when
+ * idle or still within the window; a stored chunk (or a fresh offer)
+ * since the last tick re-stamps the clock no matter the gap. Safe
+ * before a transfer exists and before ota_receiver_init(). */
+bool ota_receiver_transfer_tick(uint32_t now_ms);
 
 /* Strict standard-base64 decode (padded alphabet A-Za-z0-9+/, '=' only
  * as final-group padding, and CANONICAL final groups — non-canonical
