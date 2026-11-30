@@ -20,6 +20,9 @@ secrets.h
 server/config.toml
 server/data/
 
+# Remote-push host env (REMOTE_URL/PUSH_TOKEN; sourced by `just run`)
+.env
+
 # Rust build artifacts
 server/target/
 

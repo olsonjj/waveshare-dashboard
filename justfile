@@ -1,9 +1,29 @@
 # Solar dashboard tasks. The host service is Rust (server/), the board
 # firmware is PlatformIO (firmware/). See README.md for the architecture.
 
+# Load the gitignored root .env into every recipe's env (no-op if absent).
+# This is how `just run` picks up REMOTE_URL/PUSH_TOKEN for the remote
+# history pusher — set them once in .env, then plain `just run` is the
+# complete launch posture.
+set dotenv-load := true
+
 # Run the push server (Ctrl-C to stop). Requires server/config.toml.
+# With root .env present, the remote-history pusher is live; without it,
+# the pusher logs "remote history push disabled" and everything else is
+# unaffected (board serving, OTA, SQLite).
 run:
+    @sh -c '[ -f .env ] || echo "[just] no root .env — remote-history pusher will stay disabled (see justfile header)"'
     cd server && cargo run
+
+# Manual remote-history (re)sync from the same gitignored .env.
+#   just resync --full   → re-push every local day (idempotent upsert)
+#   just resync --from 2026-11-28 → re-push from that date on
+# Safe while `just run` is active: same-key upserts converge.
+resync *args:
+    @sh -c '[ -f .env ] || { echo "[just] no root .env — nothing to sync toward" >&2; exit 1; }'
+    cd server && REMOTE_URL="$(sed -n 's/^REMOTE_URL=//p' ../.env)" \
+        PUSH_TOKEN="$(sed -n 's/^PUSH_TOKEN=//p' ../.env)" \
+        ./target/debug/solar-push-server resync {{args}}
 
 # Compile-check + build the server (debug).
 build:
