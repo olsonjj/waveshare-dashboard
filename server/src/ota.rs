@@ -319,23 +319,36 @@ struct Transfer {
     complete_sent: bool,
 }
 
-/// The server-side update decision engine. Construct once at startup
-/// with the verified cached release; the connection loop calls
-/// `on_connect` per accepted board, then the `on_*` handlers with the
-/// parsed board lines and a wall-clock epoch.
+/// The server-side update decision engine. Constructed per accepted
+/// connection (push.rs) with the verified cached release; the
+/// connection loop calls `on_connect` per accepted board, then the
+/// `on_*` handlers with the parsed board lines and a wall-clock epoch.
+/// The reject backoff is NOT per-connection state: it is shared,
+/// session-scoped (like push.rs's done_fw) — a rollback reboot or
+/// socket blip must not reset the offer/flash/reject defense (spec
+/// story 13; the 2026-11-29 drill loops are the incident it prevents).
+pub type SharedBackoff = std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>;
+
 pub struct OtaEngine {
     params: OtaParams,
     release: Option<CachedRelease>,
     /// release fw → epoch until which it is not re-offered. The spec's
     /// (board, release) pair degenerates to the release identity here:
     /// exactly one board is served (push.rs replaces the connection).
-    backoff: HashMap<String, i64>,
+    /// SHARED across every connection of the server session.
+    backoff: SharedBackoff,
     transfer: Option<Transfer>,
 }
 
 impl OtaEngine {
     pub fn new(params: OtaParams, release: Option<CachedRelease>) -> Self {
-        OtaEngine { params, release, backoff: HashMap::new(), transfer: None }
+        OtaEngine::with_backoff(params, release, std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())))
+    }
+
+    /// push.rs's constructor: hand the engine the session-scoped backoff
+    /// map so a rejection survives the connection that armed it.
+    pub fn with_backoff(params: OtaParams, release: Option<CachedRelease>, backoff: SharedBackoff) -> Self {
+        OtaEngine { params, release, backoff, transfer: None }
     }
 
     pub fn release(&self) -> Option<&CachedRelease> {
@@ -343,9 +356,12 @@ impl OtaEngine {
     }
 
     /// A board connected: drop any transfer state from the previous
-    /// connection (backoff persists — it is about the release, not the
-    /// connection). A mid-transfer reconnect resumes via the hello's
-    /// `ota_resume`, never via leftover server state.
+    /// connection. The backoff map is SHARED and session-scoped — it
+    /// survives this reset (it is about the release, not the
+    /// connection: a rollback reboot reconnects, and the release the
+    /// board just rejected must stay on the backoff list). A
+    /// mid-transfer reconnect resumes via the hello's `ota_resume`,
+    /// never via leftover server state.
     pub fn on_connect(&mut self) {
         self.transfer = None;
     }
@@ -375,7 +391,13 @@ impl OtaEngine {
             return out;
         }
         // update candidate: board identity differs from the release
-        if let Some(&until) = self.backoff.get(&rel.fw) {
+        if let Some(until) = self
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rel.fw)
+            .copied()
+        {
             if now < until {
                 out.push(OtaEvent::Log(format!(
                     "[ota] declining {} to board on {}: rejected earlier, backing off until epoch {until}",
@@ -520,7 +542,10 @@ impl OtaEngine {
                 if self.transfer.is_some() {
                     if let Some(rel) = self.release.as_ref() {
                         let until = now + self.params.backoff_s;
-                        self.backoff.insert(rel.fw.clone(), until);
+                        self.backoff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(rel.fw.clone(), until);
                         self.transfer = None;
                         out.push(OtaEvent::Log(format!(
                             "[ota] board rejected {}{detail_s} — backing off until epoch {until}",
@@ -536,7 +561,7 @@ impl OtaEngine {
             StatusResult::Done => {
                 self.transfer = None;
                 if let Some(rel) = self.release.as_ref() {
-                    self.backoff.remove(&rel.fw);
+                    self.backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(&rel.fw);
                 }
                 out.push(OtaEvent::Log(
                     "[ota] board reports the update done — expecting it to reboot into the new build".to_string(),
@@ -967,6 +992,44 @@ mod tests {
         // after the window passes, the release is offered again
         let events = eng.on_hello(&hello("old", None), 5600);
         assert!(sends(&events)[0].contains("\"offer\""));
+    }
+
+    #[test]
+    fn backoff_is_session_scoped_survives_the_connection_that_armed_it() {
+        // The P1 the 2026-11-29 review found: a per-connection backoff
+        // reset turns every rollback reboot or socket blip into an
+        // immediate re-offer — the offer/flash/reject loop spec story
+        // 13 forbids (observed live in the drill loops). The backoff
+        // map must be shared: a rejection on THIS connection declines
+        // the next connection's hello too.
+        let backoff = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let release = Some(test_release(b"0123456789"));
+
+        let mut conn1 = OtaEngine::with_backoff(params(4, 2), release.clone(), backoff.clone());
+        conn1.on_hello(&hello("old", None), 1000);
+        let events = conn1.on_status(StatusResult::Rejected, Some("hash mismatch"), 2000);
+        assert!(logs(&events)[0].contains("backing off until epoch 5600"));
+
+        // the board reboots (rollback) and reconnects: a FRESH engine,
+        // same shared backoff map
+        let mut conn2 = OtaEngine::with_backoff(params(4, 2), release.clone(), backoff.clone());
+        conn2.on_connect();
+        let events = conn2.on_hello(&hello("old", None), 3000);
+        assert!(sends(&events).is_empty(), "no re-offer within backoff");
+        assert!(logs(&events)[0].contains("backing off"));
+
+        // after the window passes, the fresh connection offers again
+        let events = conn2.on_hello(&hello("old", None), 5600);
+        assert!(sends(&events)[0].contains("\"offer\""));
+
+        // a `done` on a later connection clears the shared state too
+        let mut conn3 = OtaEngine::with_backoff(params(4, 2), release.clone(), backoff.clone());
+        conn3.on_hello(&hello("old", None), 6000);
+        conn3.on_status(StatusResult::Done, None, 6100);
+        let mut conn4 = OtaEngine::with_backoff(params(4, 2), release, backoff);
+        let events = conn4.on_hello(&hello("older-than-before", None), 6200);
+        // no backoff debris: offered (falling through the whole ladder)
+        assert!(sends(&events).iter().any(|s| s.contains("\"offer\"")));
     }
 
     #[test]

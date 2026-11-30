@@ -116,13 +116,13 @@ int ota_otadata_active_index(
 
 bool ota_otadata_pending(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    return entry[OTA_OTADATA_BOOT_COUNT_OFF] == OTA_OTADATA_PENDING_MARKER;
+    return entry[OTA_OTADATA_PENDING_OFF] == OTA_OTADATA_PENDING_MARKER;
 }
 
 void ota_otadata_arm_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
                              uint8_t attempts)
 {
-    entry[OTA_OTADATA_BOOT_COUNT_OFF] = OTA_OTADATA_PENDING_MARKER;
+    entry[OTA_OTADATA_PENDING_OFF] = OTA_OTADATA_PENDING_MARKER;
     entry[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
     /* state deliberately untouched (ticket 09: the loader boots VALID
      * and rejects PENDING — the marker, not the state, is our pending
@@ -135,7 +135,7 @@ void ota_otadata_clear_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
     /* back to indistinguishable-from-core: 0xff marker + 0xff attempts
      * (writing 0xff to these flash bytes is a true no-op pattern) */
-    entry[OTA_OTADATA_BOOT_COUNT_OFF] = 0xff;
+    entry[OTA_OTADATA_PENDING_OFF] = 0xff;
     entry[OTA_OTADATA_ATTEMPTS_OFF] = 0xff;
     wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
 }
@@ -148,14 +148,4 @@ void ota_otadata_corrupt_crc(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
      * rebuilds otadata on the fallback boot (self-heal). */
     wr32(entry + OTA_OTADATA_CRC_OFF,
          ota_otadata_stored_crc(entry) ^ 0x55AA55AAu);
-}
-
-void ota_otadata_patch(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
-                      uint32_t state, uint8_t attempts)
-{
-    /* legacy: pending-VERIFY states are disproved-on-hardware; kept
-     * for the fixture round-trip test only */
-    wr32(entry + OTA_OTADATA_STATE_OFF, state);
-    entry[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
-    wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
 }

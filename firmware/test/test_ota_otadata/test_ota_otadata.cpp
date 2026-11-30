@@ -62,6 +62,26 @@ static const uint8_t* entry(int i)
     return g_capture + (size_t)i * OTA_OTADATA_SECTOR_SIZE;
 }
 
+/* Local copy of the retired test_patch_entry(): the fixture tests'
+ * round-trips need to write legacy state + attempts bytes and recompute
+ * the crc; production no longer does (ticket 09's label primitives
+ * superseded it — review P2: speculative generality).
+ */
+static void test_patch_entry(uint8_t entry_dst[OTA_OTADATA_ENTRY_SIZE],
+                             uint32_t state, uint8_t attempts)
+{
+    entry_dst[OTA_OTADATA_STATE_OFF] = (uint8_t)(state & 0xffu);
+    entry_dst[OTA_OTADATA_STATE_OFF + 1] = (uint8_t)((state >> 8) & 0xffu);
+    entry_dst[OTA_OTADATA_STATE_OFF + 2] = (uint8_t)((state >> 16) & 0xffu);
+    entry_dst[OTA_OTADATA_STATE_OFF + 3] = (uint8_t)((state >> 24) & 0xffu);
+    entry_dst[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
+    uint32_t crc = ota_otadata_entry_crc(entry_dst);
+    entry_dst[OTA_OTADATA_CRC_OFF] = (uint8_t)(crc & 0xffu);
+    entry_dst[OTA_OTADATA_CRC_OFF + 1] = (uint8_t)((crc >> 8) & 0xffu);
+    entry_dst[OTA_OTADATA_CRC_OFF + 2] = (uint8_t)((crc >> 16) & 0xffu);
+    entry_dst[OTA_OTADATA_CRC_OFF + 3] = (uint8_t)((crc >> 24) & 0xffu);
+}
+
 /* ---------------- CRC: the formula, pinned on live bytes ---------------- */
 
 /* THE pin: the derived formula must reproduce BOTH live CRCs exactly.
@@ -156,7 +176,7 @@ void test_invalid_state_makes_the_previous_entry_active(void)
     memcpy(entries[0], entry(0), OTA_OTADATA_ENTRY_SIZE);
     memcpy(entries[1], entry(1), OTA_OTADATA_ENTRY_SIZE);
 
-    ota_otadata_patch(entries[0], OTA_OTADATA_IMG_INVALID,
+    test_patch_entry(entries[0], OTA_OTADATA_IMG_INVALID,
                      ota_otadata_boot_attempts(entries[0]));
     TEST_ASSERT_FALSE(ota_otadata_entry_valid(entries[0]));
     TEST_ASSERT_EQUAL_INT(1, ota_otadata_active_index(entries,
@@ -211,7 +231,7 @@ void test_seq_wraparound_selects_the_newer_entry(void)
     uint32_t seqs[2] = {0xFFFFFFF0u, 2u};
     for (int i = 0; i < 2; i++) {
         memcpy(entries[i], &seqs[i], 4);
-        ota_otadata_patch(entries[i], OTA_OTADATA_IMG_VALID, 0);
+        test_patch_entry(entries[i], OTA_OTADATA_IMG_VALID, 0);
     }
     TEST_ASSERT_EQUAL_INT(1, ota_otadata_active_index(entries,
                                                       OTA_OTADATA_ENTRIES));

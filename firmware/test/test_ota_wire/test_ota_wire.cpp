@@ -19,87 +19,8 @@
 #include "ota_receiver.h"
 #include "ota_wire.h"
 
-/* ---------------- fakes for the receiver's seams ----------------
- * (minimal copies of the receiver test's fakes: each test dir is its
- * own binary, so they cannot be shared.) */
-
-class FakeSink : public OtaStagingSink {
-public:
-    std::vector<uint8_t> staged;
-    size_t capacity() const override { return 1024 * 1024; }
-    bool begin(size_t) override { staged.clear(); return true; }
-    bool store(const uint8_t* data, size_t len) override
-    {
-        staged.insert(staged.end(), data, data + len);
-        return true;
-    }
-    bool commit() override { return true; }
-    void abort() override {}
-};
-
-class FakeSha256 : public OtaSha256 {
-public:
-    uint32_t h = 0;
-    void reset() override { h = 0x9E3779B9u; }
-    void update(const uint8_t* data, size_t len) override
-    {
-        for (size_t i = 0; i < len; i++)
-            h = h * 31u + data[i] + 1u;
-    }
-    void final(uint8_t out[32]) override
-    {
-        uint32_t x = h;
-        for (int i = 0; i < 32; i++) {
-            out[i] = (uint8_t)(x >> ((i % 4) * 8));
-            x = x * 1664525u + 1013904223u;
-        }
-    }
-};
-
-class FakeReboot : public OtaReboot {
-public:
-    int requests = 0;
-    void request() override { requests++; }
-};
-
-/* ---------------- helpers ---------------- */
-
-static std::string sha_hex_of(const std::vector<uint8_t>& payload)
-{
-    FakeSha256 h;
-    h.reset();
-    h.update(payload.data(), payload.size());
-    uint8_t d[32];
-    h.final(d);
-    char hex[65];
-    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
-    return std::string(hex);
-}
-
-static std::vector<uint8_t> payload_of(const char* s)
-{
-    return std::vector<uint8_t>(s, s + strlen(s));
-}
-
-static std::string b64_of(const char* s)
-{
-    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                           "abcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    uint32_t acc = 0;
-    int nbits = 0;
-    for (size_t i = 0; i < strlen(s); i++) {
-        acc = (acc << 8) | (uint8_t)s[i];
-        nbits += 8;
-        while (nbits >= 6) {
-            nbits -= 6;
-            out += T[(acc >> nbits) & 0x3F];
-        }
-    }
-    if (nbits > 0) out += T[(acc << (6 - nbits)) & 0x3F];
-    while (out.size() % 4 != 0) out += '=';
-    return out;
-}
+/* shared fakes + helpers (test/test_support_ota.h, `-I test` in env:native) */
+#include "test_support_ota.h"
 
 /* Route one message and hand back its reply line (empty string when
  * the op was unknown). */

@@ -114,7 +114,7 @@
  *
  * It survives every kind of reset (unlike RTC memory, which a power
  * cycle clears) — exactly what a boot-count rollback policy needs. */
-#define OTA_OTADATA_BOOT_COUNT_OFF 0x04    /* label[0]: marker (see above) */
+#define OTA_OTADATA_PENDING_OFF 0x04      /* label[0]: marker (see above) */
 #define OTA_OTADATA_ATTEMPTS_OFF 0x05      /* label[1]: 0xff - attempts */
 
 /* Image states — plain values mirroring esp_ota_img_states_t (this
@@ -147,8 +147,9 @@
 
 /* ---- boot-count policy ---- */
 
-/* How many PENDING_VERIFY boots an image gets before the board marks it
- * INVALID and reboots into the previous slot. 2 = exactly one full
+/* How many PENDING-VERIFY-marker boots an image gets before the board
+ * corrupts its entry CRC and reboots into the previous slot. 2 =
+ * exactly one full
  * validation attempt: the first boot of a new image runs with the
  * self-check armed (counter 1), and the NEXT boot that arrives still
  * pending-verify — the drill's hung image, or an owner power-cycle
@@ -233,12 +234,5 @@ void ota_otadata_corrupt_crc(uint8_t entry[OTA_OTADATA_ENTRY_SIZE]);
  * valid. */
 int ota_otadata_active_index(
     const uint8_t entries[][OTA_OTADATA_ENTRY_SIZE], size_t count);
-
-/* Patch an entry in RAM: set state + attempts (LEGACY — pending-
- * arming is disproved-on-hardware, retained only for the fixture
- * parse tests' round-trips; the rollback machinery uses the label
- * primitives above) and recompute the crc field. */
-void ota_otadata_patch(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
-                      uint32_t state, uint8_t attempts);
 
 #endif /* OTA_OTADATA_H */

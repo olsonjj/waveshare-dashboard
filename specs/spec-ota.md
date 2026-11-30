@@ -172,17 +172,19 @@ hello line on the socket it already holds.
   machine that owns the ghosting budget.
 - **Self-validation policy:** the new image marks itself valid only after the
   push socket is linked **and** a sustained clean stream has been received
-  (on the order of a minute). Failure paths, both app-driven (ticket 08):
+  (on the order of a minute). Failure paths, both app-driven (ticket 08
+  policy,.ticket-09 invalidation mechanics):
   - **Never validating (linked-but-broken, or can't link):** after a bounded
     give-up window (~10 minutes, `OTA_SELFCHECK_GIVEUP_MS` — generous over
     the healthy path's boot + Wi-Fi + 60 s window, absorbing reconnect
-    cycles), the board marks the image INVALID and reboots to the previous
-    slot.
-  - **Hung image (never reaches the self-check):** every PENDING_VERIFY boot
+    cycles), the board deliberately CORRUPTS the active entry's stored CRC
+    (the empirically-confirmed rejection gate — no state byte is touched)
+    and reboots to the previous slot.
+  - **Hung image (never reaches the self-check):** every pending-marker boot
     increments a boot-attempt counter — a byte in the otadata entry's
     otherwise-unused label region, raw flash (NOT NVS; it survives every
     reset kind, which is the point) — and the second still-pending boot
-    marks the image INVALID and reboots to the previous slot. A manual
+    corrupts the entry CRC and reboots to the previous slot. A manual
     power-cycle and the WDT reset (ticket 07) both land here.
   - **Safe-bias trade-off, recorded honestly:** an owner power-cycle of a
     healthy-but-not-yet-validated image inside the window also trips the

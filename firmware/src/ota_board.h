@@ -6,12 +6,15 @@
  * Arduino `Update` API for the single commit pass (ticket 05: no flash
  * I/O during the transfer; the install phase blanks the panel so its
  * bus contention is never visible), the core's mbedtls SHA-256, and
- * `ESP.restart` — and drives the image-validation lifecycle (ticket
- * 08: the prebuilt stack's installs land VALID so its pending-verify/
- * rollback chain never runs — the app itself arms PENDING_VERIFY at
- * commit, counts pending boots, marks VALID only after the self-check,
- * and marks INVALID on failure so even the plain bootloader falls
- * back to the previous slot). The pure decisions live in ota_otadata.h
+ * `ESP.restart` — and drives the image-validation lifecycle (ticket 08's
+ * policy, ticket 09's mechanics: the prebuilt stack's installs land
+ * VALID so its pending-verify/rollback chain never runs — the app itself
+ * arms the pending-verify LABEL MARKER at commit (state stays VALID),
+ * counts pending boots, marks itself valid by clearing the marker after
+ * the self-check, and invalidates a failed pending image by deliberately
+ * CORRUPTING the entry's stored CRC (the loader's one proven rejection
+ * gate; the IDF adopt-write then self-heals otadata on the fallback
+ * boot). The pure decisions live in ota_otadata.h
  * and ota_selfcheck.h; this file is their thin board glue.
  *
  * NOT host-testable by design (Update.h / ESP.restart do not exist off

@@ -22,7 +22,7 @@
 //! the screen lines are useless behind the board's update view anyway).
 //! Purely server-side push-loop behavior: no protocol/wire change.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,7 +31,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::buckets::{self, DayState};
 use crate::clock::local_parts;
 use crate::contract::ScreenState;
-use crate::ota::{identity_mismatch_log, BoardLine, CachedRelease, OtaEngine, OtaParams};
+use crate::ota::{
+    identity_mismatch_log, BoardLine, CachedRelease, OtaEngine, OtaParams, SharedBackoff,
+};
 
 pub fn now_epoch() -> i64 {
     SystemTime::now()
@@ -93,6 +95,13 @@ pub fn serve_with_ota(
     // connections for the server's whole session: the expectation the
     // next hello must meet (identity_mismatch_log above).
     let done_fw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Reject backoff, shared across connections for the server's whole
+    // session (spec story 13): a rollback reboot or socket blip
+    // reconnects, and the release the board just rejected must STAY on
+    // the backoff list — a per-connection map resets it and re-arms the
+    // exact offer/flash/reject loop the backoff exists to prevent
+    // (2026-11-29 drill incident). Same lifecycle pattern as done_fw.
+    let backoff: SharedBackoff = Arc::new(Mutex::new(std::collections::HashMap::new()));
     // The install-phase push pause (see PushPause above): armed by the
     // connection that sent `complete`, disarmed by its final status.
     let push_pause: PushPause = Arc::new(Mutex::new(None));
@@ -222,10 +231,11 @@ pub fn serve_with_ota(
             let params = ota_state.params.clone();
             let release = ota_state.release.clone();
             let done_fw = done_fw.clone();
+            let backoff = backoff.clone();
             let push_pause = push_pause.clone();
             let conn = conn.clone();
             thread::spawn(move || {
-                let mut engine = OtaEngine::new(params, release);
+                let mut engine = OtaEngine::with_backoff(params, release, backoff);
                 engine.on_connect();
                 board_reader(read_half, conn, &mut engine, &done_fw, &peer.to_string(), &push_pause, conn_id);
             });
@@ -255,6 +265,39 @@ fn disarm_pause_if_ours(push_pause: &PushPause, conn_id: u64) {
     }
 }
 
+/// Server-side guard for the board→server wire: board lines are tiny
+/// (identity + ack + status, ≤ ~120 bytes — the wire contract's other
+/// half caps chunk lines at OTA_CHUNK_BINARY_MAX). A peer emitting
+/// bytes without a newline must not grow the buffer unboundedly: read
+/// up to the cap, keep consuming to the newline so the stream stays in
+/// sync, discard the overflow (parse then fails → logged + ignored,
+/// like any malformed line). Trusted LAN, so the cap is generous.
+const OTA_BOARD_LINE_MAX: usize = 512;
+
+fn read_capped_line(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut String,
+    cap: usize,
+) -> std::io::Result<usize> {
+    line.clear();
+    let mut total = 0usize;
+    let mut byte = [0u8; 1];
+    loop {
+        let got = reader.read(&mut byte)?;
+        if got == 0 {
+            return Ok(if total == 0 { 0 } else { total });
+        }
+        total += 1;
+        if byte[0] == b'\n' {
+            return Ok(total);
+        }
+        if line.len() < cap {
+            // the wire is ASCII text (board's sender clamps too)
+            line.push(byte[0] as char);
+        }
+    }
+}
+
 /// The per-connection board→server line loop. Parse errors are logged
 /// and ignored — never fatal: a malformed line must not break the 1 s
 /// screen-state stream on the same socket (additive-contract
@@ -271,8 +314,7 @@ fn board_reader(
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        match read_capped_line(&mut reader, &mut line, OTA_BOARD_LINE_MAX) {
             Ok(0) | Err(_) => {
                 // board closed / dropped: this thread winds down. If
                 // this connection armed the push pause (board died

@@ -165,9 +165,10 @@ public:
              * the new image AND its otadata entry with state VALID — the
              * one state the loader provably boots (the core's install
              * semantics; empirically confirmed E1/E2a). We must NOT
-             * touch the state: ticket 08 armed PENDING_VERIFY and the
-             * loader rejected every such entry (E2b) — no update could
-             * ever boot. Instead the pending-verify marker goes into
+             * touch the state: ticket 08 armed the entry's STATE as
+             * PENDING_VERIFY and the loader rejected every such entry
+             * (E2b) — no update could ever boot. Instead the
+             * pending-verify marker goes into
              * the label region the loader never reads: this entry is
              * "installed but not yet self-validated", the self-check
              * arms from it, and the boot counter will roll it back if
@@ -275,14 +276,16 @@ static void ota_board_log(const char* line)
  * VALID at install time, so its pending-verify/rollback chain never
  * runs — proved live 2026-11-29: the step-3 drill re-booted a
  * deliberately un-bootable image on every reset. The app therefore
- * drives the lifecycle itself: the commit tail arms the fresh entry as
- * PENDING_VERIFY, ota_board_init counts pending-verify boots, the
- * self-check marks success VALID, and failure (never validating within
- * the give-up window, or exhausting the boot attempts) marks INVALID —
- * which makes even the plain bootloader fall back to the previous
- * slot, because it selects the highest-seq entry that is CRC-valid and
- * not INVALID/ABORTED (verified by disassembling the installed
- * bootloader's ota_select_valid).
+ * drives the lifecycle itself: the commit tail arms the fresh entry's
+ * pending-verify LABEL MARKER (state stays VALID — the ticket-08
+ * PENDING_VERIFY state is disproved on hardware, E2b),
+ * ota_board_init counts pending-marker boots, the self-check marks
+ * success by CLEARING the marker, and failure (never validating within
+ * the give-up window, or exhausting the boot attempts) deliberately
+ * CORRUPTS the entry's stored CRC — which makes even the plain
+ * bootloader fall back to the previous slot, because it rejects
+ * CRC-mismatched entries on ota_select_valid's gate (E2c; the
+ * adopt-write then self-heals otadata on the fallback boot).
  *
  * The decisions are pure (src/ota_otadata.{h,cpp}, pinned by the
  * native harness against the live-captured otadata fixture); this
@@ -397,12 +400,13 @@ static void ota_otadata_arm_pending_verify(void)
  * the pending bit. */
 static bool s_pending_verify = false;
 
-/* Boot-count fallback (ticket 08): the drill's hung image never reaches
- * the self-check, so recovery is boot-count based. Every PENDING_VERIFY
- * boot increments the active entry's counter (a flash byte that
- * survives every reset kind — see ota_otadata.h); when the count
- * reaches OTA_BOOT_ATTEMPTS_MAX the image is marked INVALID and the
- * board reboots — the plain bootloader then picks the previous slot.
+/* Boot-count fallback (ticket 08 policy, ticket 09 mechanics): the
+ * drill's hung image never reaches the self-check, so recovery is
+ * boot-count based. Every pending-marker boot increments the active
+ * entry's attempt counter (a flash byte that survives every reset kind
+ * — see ota_otadata.h); when the count reaches OTA_BOOT_ATTEMPTS_MAX
+ * the entry's CRC is deliberately corrupted and the board reboots —
+ * the plain bootloader then picks the previous slot.
  * A manual power-cycle and the WDT reset (ticket 07) both land here. */
 /* Mark the ACTIVE entry unbootable by corrupting its stored CRC
  * (ticket 09; load experiment E2c — the loader's CRC gate is the only
