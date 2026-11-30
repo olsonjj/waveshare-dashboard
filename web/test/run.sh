@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# run.sh — ticket-01 test entry. Boots a disposable Postgres (Docker),
-# runs the history schema migration seam and the health-handler seam
-# against it, then confirms the BUILT app (`npm run build` output) serves
-# GET /api/health round-tripping that database over real HTTP.
+# run.sh — test entry. Boots a disposable Postgres (Docker), runs the
+# history schema migration seam and the health-handler seam against it,
+# then confirms the BUILT app (`npm run build` output) serves
+# GET /api/health round-tripping that database over real HTTP, and runs
+# the ticket-02 HTTP-boundary tests (POST /ingest + GET /history) against
+# the same built app + disposable DB.
 #
 # Skipped cleanly (exit 0) when Docker is unavailable — the PR records it.
 set -euo pipefail
@@ -72,7 +74,7 @@ echo "== migrate CLI: second run is a no-op (up to date)"
 node db/migrate.ts | grep -q 'up to date'
 
 echo "== built app: GET /api/health round-trips the DB over HTTP"
-PORT="$HTTP_PORT" DATABASE_URL="$DATABASE_URL" node .output/server/index.mjs >/tmp/wh-health-server.log 2>&1 &
+PORT="$HTTP_PORT" DATABASE_URL="$DATABASE_URL" INGEST_TOKEN=testtoken node .output/server/index.mjs >/tmp/wh-health-server.log 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 30); do
   curl -s "$BASE/api/health" >/tmp/wh-health.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health.json && break
@@ -82,6 +84,26 @@ cat /tmp/wh-health.json
 grep -q '"ok": true' /tmp/wh-health.json
 grep -q '"db": "reachable"' /tmp/wh-health.json
 echo "built app health route OK"
+
+echo "== built app: ticket-02 HTTP boundary (POST /ingest + GET /history) vs disposable DB"
+TEST_BASE_URL="$BASE" TEST_INGEST_TOKEN=testtoken node --test test/api.test.ts
+
+echo "== restart the app without INGEST_TOKEN: health stays up, ingest refuses (503)"
+stop_server "$SERVER_PID"
+SERVER_PID=""
+PORT="$HTTP_PORT" DATABASE_URL="$DATABASE_URL" node .output/server/index.mjs >/tmp/wh-ingest-notoken.log 2>&1 &
+SERVER_PID=$!
+sleep 1
+for _ in $(seq 1 30); do
+  curl -s "$BASE/api/health" >/dev/null 2>&1 && break
+  sleep 1
+done
+STATUS_NOTOKEN=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+[ "$STATUS_NOTOKEN" = "200" ]
+STATUS_NOTOKEN_INGEST=$(curl -s -o /dev/null -w '%{http_code}' \
+  -X POST "$BASE/ingest" -H 'content-type: application/json' -d '{"v":1,"rows":[],"days":[]}')
+[ "$STATUS_NOTOKEN_INGEST" = "503" ]
+echo "ingest disabled without INGEST_TOKEN OK (503)"
 
 stop_server "$SERVER_PID"
 SERVER_PID=""

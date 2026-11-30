@@ -9,8 +9,20 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as HistoryRouteImport } from './routes/history'
+import { Route as IngestRouteImport } from './routes/ingest'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 
+const HistoryRoute = HistoryRouteImport.update({
+  id: '/history',
+  path: '/history',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const IngestRoute = IngestRouteImport.update({
+  id: '/ingest',
+  path: '/ingest',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiHealthRoute = ApiHealthRouteImport.update({
   id: '/api/health',
   path: '/api/health',
@@ -18,29 +30,51 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
 } as any)
 
 export interface FileRoutesByFullPath {
+  '/history': typeof HistoryRoute
+  '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRoutesByTo {
+  '/history': typeof HistoryRoute
+  '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
+  '/history': typeof HistoryRoute
+  '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/api/health'
+  fullPaths: '/history' | '/ingest' | '/api/health'
   fileRoutesByTo: FileRoutesByTo
-  to: '/api/health'
-  id: '__root__' | '/api/health'
+  to: '/history' | '/ingest' | '/api/health'
+  id: '__root__' | '/history' | '/ingest' | '/api/health'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
+  HistoryRoute: typeof HistoryRoute
+  IngestRoute: typeof IngestRoute
   ApiHealthRoute: typeof ApiHealthRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/history': {
+      id: '/history'
+      path: '/history'
+      fullPath: '/history'
+      preLoaderRoute: typeof HistoryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/ingest': {
+      id: '/ingest'
+      path: '/ingest'
+      fullPath: '/ingest'
+      preLoaderRoute: typeof IngestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/health': {
       id: '/api/health'
       path: '/api/health'
@@ -52,6 +86,8 @@ declare module '@tanstack/react-router' {
 }
 
 const rootRouteChildren: RootRouteChildren = {
+  HistoryRoute: HistoryRoute,
+  IngestRoute: IngestRoute,
   ApiHealthRoute: ApiHealthRoute,
 }
 export const routeTree = rootRouteImport
