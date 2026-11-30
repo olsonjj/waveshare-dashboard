@@ -5,3 +5,5 @@ dist/
 .vercel/
 *.tsbuildinfo
 .tanstack/
+.env*
+!.env.example

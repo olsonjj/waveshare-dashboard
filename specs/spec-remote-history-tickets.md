@@ -30,22 +30,30 @@ seeing the route respond, with the database reachable behind it.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #23, review fixes in d9927b0; deployed
+and verified live 2026-11-30 (`/api/health` → 200 round-trip; see
+`docs/NOTES.md`).
 
-- [ ] `web/` exists in the repo as a TanStack Start app with server
+- [x] `web/` exists in the repo as a TanStack Start app with server
   routes only (no page routes) and deploys to Vercel via
-  `rootDirectory` configuration.
-- [ ] Neon is provisioned via the Vercel Postgres integration; the
+  `rootDirectory` configuration. *(Root Directory = `web/` is a Vercel
+  project setting, not a `vercel.json` field — recorded in
+  `docs/NOTES.md`.)*
+- [x] Neon is provisioned via the Vercel Postgres integration; the
   app reads its database URL from the Vercel integration, not committed
-  secrets.
-- [ ] The history schema exists: one bucket-row table keyed on
+  secrets. *(Store `neon-fuchsia-flower`;
+  `DATABASE_URL`/`POSTGRES_URL`; local-only creds in gitignored
+  `web/.env.local`.)*
+- [x] The history schema exists: one bucket-row table keyed on
   `(date, bucket_idx)` with nullable kWh and `wh_start` values
   (NULL = no data, never fake zero), plus a no-duplicate sidecar for
   the day-level metadata (`peak_w`, `last_wh`, `last_ts`) — chosen
-  so that the history read is a single query.
-- [ ] A trivial server route (health/ping style) is live on the
+  so that the history read is a single query. *(Single-query LEFT JOIN
+  documented in the migration header, test-covered, schema verified
+  live in Neon.)*
+- [x] A trivial server route (health/ping style) is live on the
   deployed URL and confirms the database connection round-trips.
-- [ ] Deployment does not require uncommitted environment files
+- [x] Deployment does not require uncommitted environment files
   (everything the build needs is in repo + Vercel config).
 
 ## 02: Remote API surface — authenticated ingest + history read
@@ -61,22 +69,30 @@ against the same shape).
 
 **Blocked by:** 01 (Vercel app skeleton with Neon and history schema)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #26, review fix in 79996c7 (day-only
+dates surfaced in `GET /history`). Contract verified field-for-field
+against the Rust pin; `INGEST_TOKEN` env name fixed; live-on-deployed
+activation is the operator's `INGEST_TOKEN` env + redeploy (PR body's
+curl recipe).
 
-- [ ] `POST /ingest` accepts a batch of expanded bucket rows plus
+- [x] `POST /ingest` accepts a batch of expanded bucket rows plus
   day-level metadata; the whole batch upserts in a transaction keyed on
   `(date, bucket_idx)`; a repeated identical ingest changes nothing.
-- [ ] `POST /ingest` without a valid bearer token is rejected with a
+- [x] `POST /ingest` without a valid bearer token is rejected with a
   400/401-class response; the token comes from an env var.
-- [ ] `GET /history?from&to` returns expanded bucket rows and day
+  *(Timing-safe compare; token unset → 503 so ingest is never open.)*
+- [x] `GET /history?from&to` returns expanded bucket rows and day
   metadata as JSON for the inclusive range, bounded by a sane max span;
-  dates are mirrored verbatim, never re-derived.
-- [ ] The HTTP-boundary integration test boots the built app against a
+  dates are mirrored verbatim, never re-derived. *(Cap = 366 distinct
+  dates; single statement incl. day-only dates.)*
+- [x] The HTTP-boundary integration test boots the built app against a
   test database (Neon branch or a local disposable Postgres) and
   covers: roundtrip (ingest → history returns what was pushed),
   duplicate upsert, auth rejection, range filtering and cap.
+  *(Disposable Docker Postgres; production Neon never test-targeted.)*
 - [ ] Endpoints are live on the deployed instance (not only passing
-  locally).
+  locally). *(Pending: `INGEST_TOKEN` set in Vercel + redeploy —
+  see PR #26 'Operator steps at merge'.)*
 
 ## 03: Rust remote-pusher on the 60 s poll loop
 
@@ -93,22 +109,27 @@ instead of the board).
 **Blocked by:** None (can start immediately — parallel track with 01–02;
 defines and fixes the ingest payload shape that ticket 02 implements)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #22, review fixes in 5c4a82a
+(save-error gate, seam-only unit tests, injectable config logic).
+Ingest JSON shape fixed and pinned by test; contract documented in
+the PR body.
 
-- [ ] After a successful poll write, today's changed `(date,
+- [x] After a successful poll write, today's changed `(date,
   bucket_idx)` rows plus day metadata are pushed as a single batch in
   the agreed JSON shape, with the bearer token header.
-- [ ] An unchanged table produces a no-visible-diff push (duplicate
-  upsert is harmless by construction).
-- [ ] A failing (500) or timing-out remote causes limited inline retry
+- [x] An unchanged table produces a no-visible-diff push (duplicate
+  upsert is harmless by construction). *(Metadata-only POST still
+  fires every cycle — spec-compliant; noted for ticket-02/05
+  ingest cost.)*
+- [x] A failing (500) or timing-out remote causes limited inline retry
   (3 attempts × ~2 s per-attempt timeout) and leaves pushing to the
   next cycle; the poll loop and board feed continue on schedule.
-- [ ] With remote URL/token unset, the pusher is disabled with a
+- [x] With remote URL/token unset, the pusher is disabled with a
   one-time log; poll behavior is otherwise identical.
-- [ ] Fake-remote tests cover: steady-state changed-row push with
+- [x] Fake-remote tests cover: steady-state changed-row push with
   correct auth header, duplicate push no-diff, 500/timeout retry path,
   and the cycle-budget ceiling under a hung remote.
-- [ ] The push runs only after the cycle's board-serving work is done
+- [x] The push runs only after the cycle's board-serving work is done
   (test asserts the board feed timing is not affected by a slow
   remote).
 
@@ -123,18 +144,24 @@ remote.
 
 **Blocked by:** 03 (Rust remote-pusher on the 60 s poll loop)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #25, review fix in 365e7cb (consistent
+loud parse-error posture). Byte-identical wire pin vs the pusher;
+`SELECT`-only store additions; runbook note for ticket 05: a
+persistently hung remote costs `--full` ~6 s/day serially
+(spec-inherent).
 
-- [ ] `resync --from YYYY-MM-DD` pushes every locally present day in
+- [x] `resync --from YYYY-MM-DD` pushes every locally present day in
   the inclusive range; days with no local row produce no writes.
-- [ ] `resync --full` walks the entire local history.
-- [ ] Resync uses the same JSON shape and upsert path as the pusher
-  (no parallel serialization logic).
-- [ ] Resync is safe to run while the steady-state pusher is active
+- [x] `resync --full` walks the entire local history.
+- [x] Resync uses the same JSON shape and upsert path as the pusher
+  (no parallel serialization logic). *(Shared
+  `prepare_full_day`/`push`; wire-equality test vs the pusher's first
+  push.)*
+- [x] Resync is safe to run while the steady-state pusher is active
   (concurrent same-key upserts cannot corrupt or duplicate).
-- [ ] Fake-remote tests cover: range walking, missing days produce no
+- [x] Fake-remote tests cover: range walking, missing days produce no
   writes, and resync output reports what was pushed/skipped.
-- [ ] The resync summary makes it usable as a discrepancy checker from
+- [x] The resync summary makes it usable as a discrepancy checker from
   the other direction (counts pushed per day, so a local-vs-`GET
   /history` diff is easy to interpret).
 

@@ -718,3 +718,30 @@ So it is not silently lost before tickets 02/05:
 - **Region**: Vercel default (nearest to the user) — spec Further Notes default.
 - **Healthcheck after deploy**: `GET /api/health` (also confirms a DB
   round-trip; 503 when the DB env is unset).
+
+## 2026-11-30: remote-history deployed — ticket 01 live end-to-end
+
+- **Vercel project**: `waveshare-solar` (owner john37). Git → `main` = Production
+  (PR #24 import merged the feature work onto `main`); `feat/remote-history`
+  gets Preview deployments — tickets 02/04/05 PR into `feat/remote-history` →
+  merge to `main` to release.
+- **Production URL**: https://web-sepia-ten-22.vercel.app (stable alias;
+  per-deployment URLs are Vercel-auth-walled).
+- **Healthcheck**: `GET /api/health` → `{"ok": true, "db": "reachable",
+  "bucketRows": 0, "dayRows": 0}` (200) — verified from CLI post-deploy.
+- **Database**: Vercel Postgres integration `neon-fuchsia-flower` (Neon),
+  region `us-east-1`, host `ep-round-hall-bbuox7yv[-pooler].c-15…
+  .aws.neon.tech`. Injected envs: `DATABASE_URL`, `POSTGRES_URL`, and friends —
+  the app reads (`web/src/db-url.ts`) `DATABASE_URL` or `POSTGRES_URL` only.
+  **Posture gotcha fixed in-session**: the store was initially attached to
+  Preview only; Production was blank (`db: "unconfigured"` 503) until the
+  store's environments were enabled + a Production redeploy.
+- **Schema**: `0001_history.sql` applied to the production Neon db the same
+  day (unpooled URL, single run) — `history_bucket` + `history_day` verified
+  column-for-column; second `node db/migrate.ts` run reports `up to date`.
+- **Env-var hygiene**: `web/.gitignore` now ignores `.env*`; local-only copy
+  of the connection strings lives in untracked `web/.env.local` (never
+  committed). Consider a Neon password rotation at ticket-05 cutover.
+- **Not yet configured (by design)**: ingest token + `REMOTE_URL`/`PUSH_TOKEN`
+  on the Mac host — that is ticket 02 (endpoint) + ticket 05 (cutover); the
+  Rust pusher logs-disabled until then.
