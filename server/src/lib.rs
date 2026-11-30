@@ -9,5 +9,6 @@ pub mod contract;
 pub mod envoy;
 pub mod ota;
 pub mod push;
+pub mod remote_push;
 pub mod releases;
 pub mod store;
