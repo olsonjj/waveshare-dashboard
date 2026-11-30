@@ -216,7 +216,10 @@ this drill's fix NOTHING watched the transfer itself).
    the 10 s socket retries), the server re-offers the same release and
    the transfer runs AGAIN from byte 0 (the RAM-only resume design's
    honest cost — an aborted partial is re-sent, not resumed) and
-   completes normally per step 2.
+   completes normally per step 2. (The restart matters twice over: it
+   brings the server back AND clears its session backoff — the board's
+   `no transfer in progress` rejects to the dead transfer put the
+   release on the server's 1-hour session backoff otherwise.)
 
 **Variant worth one run (the reconnect case, which must NOT trigger the
 abort):** instead of killing the server, RESTART it mid-transfer (same
