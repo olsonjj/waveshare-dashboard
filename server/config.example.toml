@@ -54,3 +54,11 @@ ack_window = 4
 # Seconds a board-rejected release is not re-offered, so a poison image
 # cannot create an offer/flash/reject loop.
 backoff_s = 3600
+
+# Remote history (specs/spec-remote-history.md): configured by ENV VARS,
+# not TOML — set REMOTE_URL (remote base URL) and PUSH_TOKEN (its ingest
+# bearer token) to enable the 60 s poll's off-box history push. Unset or
+# partially set = pusher disabled (logged once at startup); polling and
+# the board feed are otherwise identical.
+#   export REMOTE_URL="https://<project>.vercel.app"
+#   export PUSH_TOKEN="<long random secret>"
