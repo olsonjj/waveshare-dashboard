@@ -673,3 +673,24 @@ Hazard recorded in the drill doc: while the server still offers the
 poison tag, the rollback's healthy hello re-offers the poison — the
 drill swapped the tag to a healthy cached release; the same dynamics
 apply to production tag flips.
+
+## 2026-11-30: ticket 04 CLOSED — CI releases + auto mode, live end-to-end
+
+- **CI chain:** repo secrets set from local secrets.h (no leaks in the
+  257 KB CI log — grep-verified); tag `v1.3.0` @ `5c0d5a3` (PR #18:
+  pin espressif32@8.0.0 — CI unpinned resolved 9.0.0 where
+  mbedtls/sha256.h broke); run 46465881291 green; release digest
+  cross-checked against a downloaded re-hash (`ab3cb402…`).
+- **Server fetched from GitHub**: `fetched + cached` (no hand-seed);
+  dress rehearsal log-only decline board-side silent.
+- **Auto-mode gate + hands-off demo in one run**: 82 s transfer
+  (2048/2), dark commit 5 s, CI image boots (1.4 MB — 25% smaller
+  than the local macOS build; Linux toolchain delta, proven on
+  hardware), self-validates at exactly 60 s, server current. Owner
+  eyeball: zero artifacts. **WDT (ticket 07) armed for the whole
+  run** — first production run the watchdog covered.
+- **Panel camera removed**: runbook step 7 amended (PR #19) to the
+  camera-free stack (eyeball + glitch_watch serial logger); cam_watch
+  retired.
+- Server config now rests at production posture: mode auto, tag
+  v1.3.0, 2048/2. Watcher record: `~/.glitchwatch/serial.log`.
