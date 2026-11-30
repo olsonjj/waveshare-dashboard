@@ -10,5 +10,12 @@ import tailwindcss from '@tailwindcss/vite'
 // https://nitro.build/deploy/providers/vercel). Deploy the repo with the
 // Vercel project's Root Directory set to `web/`.
 export default defineConfig({
+  // `~` aliases map to src/ (matches the tsconfig paths entry; Vite needs
+  // its own copy — the TS config alone does not affect module resolution).
+  resolve: {
+    alias: {
+      '~': new URL('./src', import.meta.url).pathname,
+    },
+  },
   plugins: [tanstackStart(), nitro(), viteReact(), tailwindcss()],
 })
