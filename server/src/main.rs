@@ -17,6 +17,7 @@ use solar_push_server::config;
 use solar_push_server::envoy::EnvoyClient;
 use solar_push_server::ota::{OtaMode, OtaParams};
 use solar_push_server::push::{now_epoch, serve_with_ota, OtaServeState};
+use solar_push_server::remote_push::RemotePusher;
 use solar_push_server::releases;
 use solar_push_server::store;
 
@@ -102,9 +103,13 @@ fn main() {
         let state = state.clone();
         let conn = conn.clone();
         let envoy = EnvoyClient::new(&cfg.envoy_host, &cfg.envoy_token);
+        // remote-history pusher: env-configured (specs/spec-remote-history.md);
+        // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling
+        let mut remote = RemotePusher::from_env();
         let interval = cfg.poll_interval_s.max(5);
         std::thread::spawn(move || loop {
             let t0 = std::time::Instant::now();
+            let mut prepared = None;
             match envoy.fetch() {
                 Ok(r) => {
                     let now = now_epoch();
@@ -135,8 +140,17 @@ fn main() {
                         r.wh_7day,
                         t0.elapsed()
                     );
+                    // snapshot the remote batch cheaply under the state lock;
+                    // the actual push happens AFTER the lock is released (see
+                    // below) so the 1 s board feed is never delayed by the remote
+                    prepared = remote.as_ref().map(|rp| rp.prepare(&st));
                 }
                 Err(e) => eprintln!("[poll] {e} — serving cached state"),
+            }
+            if let (Some(rp), Some(prep)) = (remote.as_mut(), prepared.take()) {
+                // inline, bounded (~3 × 2 s worst case): runs on this poll
+                // thread, never holding the state lock the board feed needs
+                rp.push(&prep);
             }
             let spent = t0.elapsed();
             if spent < Duration::from_secs(interval) {
