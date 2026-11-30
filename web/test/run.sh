@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# run.sh — ticket-01 test entry. Boots a disposable Postgres (Docker),
+# runs the history schema migration seam and the health-handler seam
+# against it, then confirms the BUILT app (`npm run build` output) serves
+# GET /api/health round-tripping that database over real HTTP.
+#
+# Skipped cleanly (exit 0) when Docker is unavailable — the PR records it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PG_CONTAINER=waveshare-history-ticket01-pg
+PG_PORT="${PG_PORT:-15433}"
+HTTP_PORT="${HTTP_PORT:-3999}"
+BASE="http://localhost:$HTTP_PORT"
+
+if ! docker info >/dev/null 2>&1; then
+  echo "SKIP: docker daemon unavailable — disposable-Postgres tests (migration + health seams) not run"
+  exit 0
+fi
+
+docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
+cleanup() {
+  [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" >/dev/null 2>&1 || true
+  [ -n "${SERVER_PID:-}" ] && wait "$SERVER_PID" 2>/dev/null || true
+  docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+docker run -d --name "$PG_CONTAINER" \
+  -e POSTGRES_PASSWORD=test -e POSTGRES_DB=history \
+  -p "$PG_PORT:5432" postgres:17-alpine >/dev/null
+
+for _ in $(seq 1 60); do
+  docker exec "$PG_CONTAINER" pg_isready -q -U postgres 2>/dev/null && break
+  sleep 1
+done
+# pg_isready can pass between server restarts; wait for an actual query
+# round-trip on the target database before continuing.
+for _ in $(seq 1 30); do
+  docker exec "$PG_CONTAINER" psql -q -U postgres -d history -c 'select 1' >/dev/null 2>&1 && break
+  sleep 1
+done
+docker exec "$PG_CONTAINER" psql -q -U postgres -d history -c 'select 1'
+
+export DATABASE_URL="postgresql://postgres:test@localhost:$PG_PORT/history"
+
+echo "== build (npm run build)"
+if lsof -i :"$HTTP_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "FAIL: port $HTTP_PORT is already in use — free it or set HTTP_PORT"
+  exit 1
+fi
+npm run build
+
+echo "== seam tests (migration application + health handler vs disposable DB)"
+node --test test/db.test.ts
+
+echo "== migrate CLI: second run is a no-op (up to date)"
+node db/migrate.ts | grep -q 'up to date'
+
+echo "== built app: GET /api/health round-trips the DB over HTTP"
+PORT="$HTTP_PORT" DATABASE_URL="$DATABASE_URL" node .output/server/index.mjs >/tmp/wh-health-server.log 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 30); do
+  curl -s "$BASE/api/health" >/tmp/wh-health.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health.json && break
+  sleep 1
+done
+cat /tmp/wh-health.json
+grep -q '"ok": true' /tmp/wh-health.json
+grep -q '"db": "reachable"' /tmp/wh-health.json
+echo "built app health route OK"
+
+kill "$SERVER_PID" >/dev/null 2>&1 || true
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+
+echo "== built app without DB config: health route degrades to 503 (unconfigured, no fake data)"
+env -u DATABASE_URL -u POSTGRES_URL PORT="$HTTP_PORT" node .output/server/index.mjs >/tmp/wh-health-server-nodb.log 2>&1 &
+SERVER_PID=$!
+sleep 1
+for _ in $(seq 1 30); do
+  curl -s "$BASE/api/health" >/tmp/wh-health-nodb.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health-nodb.json && break
+  sleep 1
+done
+STATUS_NO_DB=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+grep -q '"db": "unconfigured"' /tmp/wh-health-nodb.json
+[ "$STATUS_NO_DB" = "503" ]
+echo "503 unconfigured OK"

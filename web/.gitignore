@@ -1,0 +1,6 @@
+# Runtime deps are committed in the lockfile; local artifacts stay untracked
+node_modules/
+dist/
+.output/
+.vercel/
+*.tsbuildinfo
