@@ -7,6 +7,10 @@ pio-build/
 *.elf
 *.bin
 *.map
+# …except the live-captured otadata fixture (ticket 08): it is test
+# evidence the native harness reads (test/test_ota_otadata/), not a
+# build artifact — the CRC/layout pins depend on these exact bytes.
+!firmware/test/test_ota_otadata/otadata_capture.bin
 
 # Credentials — never commit these
 secrets.h
@@ -40,6 +44,7 @@ __pycache__/
 .agents/skills/*
 !.agents/skills/esp32-firmware-engineer
 
-# generated build stamp (pre_build_stamp.py)
+# generated build headers (pre_build_*.py): never commit
 firmware/include/build_stamp.h
+firmware/include/fw_version.h
 .vscode/

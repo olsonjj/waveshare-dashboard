@@ -319,7 +319,7 @@ fetch-correlated class, and it is the reproducible, actionable one. PSU swap
 Cold-start summary of today's session (board reset ~15:00, user continuing
 to run the workload-minimal build).
 
-**Push rearchitecture deployed & verified live** (spec.md, branch
+**Push rearchitecture deployed & verified live** (specs/spec.md, branch
 `push-rearchitecture`): Rust server ran unbroken overnight (same PID,
 midnight rollover correct: yesterday's row closed 23:59:49, fresh day
 row live), board stayed linked, ~900 B/s per second. The fetch-class

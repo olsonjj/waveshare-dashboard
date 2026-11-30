@@ -28,6 +28,10 @@
 
 #include "esp_lv_adapter_arduino.h"   // esp_lv_adapter_lock/unlock for UI updates
 #include "dashboard_ui.h"
+#include "fw_version.h"              // FW_VERSION_IDENT (generated pre-build)
+#include "ota_board.h"               // pending-verify selfcheck pump
+#include "ota_receiver.h"            // in-session resume state for hello
+#include "ota_wire.h"                // ota-line dispatcher + reply formatting
 
 /* ---------- constants ---------- */
 
@@ -107,6 +111,25 @@ static void radio_up_and_connect(void)
 
 /* ---------- push line handling ---------- */
 
+/* First-ever board TRANSMIT (spec-ota wire shapes): announce the build
+ * identity immediately on connect so the server can compare exact
+ * strings and decide on an offer. ota_resume appears only while an
+ * in-session transfer is still in flight (RAM-only state in the pure
+ * receiver, reported to the server so a mid-transfer socket drop picks
+ * up from the received offset instead of byte zero). Hello-less servers
+ * are unharmed: a legacy server never reads the socket. */
+static void send_hello(void)
+{
+    const char* resume_fw = nullptr;
+    uint32_t resume_offset = 0;
+    if (ota_receiver_resume(&resume_fw, &resume_offset)) {
+        sock.printf("{\"v\":1,\"hello\":{\"fw\":\"%s\",\"ota_resume\":{\"fw\":\"%s\",\"offset\":%lu}}}\n",
+                    FW_VERSION_IDENT, resume_fw, (unsigned long)resume_offset);
+    } else {
+        sock.printf("{\"v\":1,\"hello\":{\"fw\":\"%s\"}}\n", FW_VERSION_IDENT);
+    }
+}
+
 /* The push payload is ~900 B; parsing it on the internal heap adds churn
  * to a pool that runs at ~45 KB free, so the JSON document allocates from
  * PSRAM instead (~5.8 MB free — see GHOSTING_INVESTIGATION §8 telemetry).
@@ -125,6 +148,45 @@ public:
     }
 };
 
+/* ---------- OTA line routing (spec-ota wire shapes) ---------- */
+
+/* One parsed "ota" object, routed through the pure dispatcher
+ * (ota_wire.cpp) to the receiver, with the reply line (ota_ack /
+ * ota_status) sent straight back on the same socket.
+ *
+ * Radio-quiet: this is the ONLY per-line OTA cost and it exists only
+ * while chunks are actually flowing — a board with no transfer in
+ * progress never reaches this code (the single ArduinoJson key probe
+ * below in process_line is the entire idle cost, once per second).
+ * No per-second work was added anywhere for OTA. */
+static void handle_ota_line(JsonDocument& doc)
+{
+    JsonObjectConst ota = doc["ota"];
+    if (ota.isNull()) return;   /* defensive: process_line checked this */
+
+    OtaWireMsg msg = {};   /* zero fields = null fw/b64/sha; the receiver
+                            * rejects a malformed op explicitly */
+    msg.op = ota["op"] | (const char*)nullptr;
+    msg.fw = ota["fw"] | (const char*)nullptr;
+    msg.size = ota["size"] | 0u;
+    msg.sha256 = ota["sha256"] | (const char*)nullptr;
+    msg.offset = ota["offset"] | 0u;
+    msg.b64 = ota["b64"] | (const char*)nullptr;
+
+    char reply[OTA_WIRE_REPLY_MAX];
+    size_t reply_len = 0;
+    if (!ota_wire_route(&msg, reply, sizeof(reply), &reply_len)) {
+        Serial.printf("[push] unknown ota op '%s' — line dropped\n",
+                      msg.op ? msg.op : "(none)");
+        return;
+    }
+    /* reply write result deliberately ignored: a failed write stalls the
+     * server's ack window, the stream goes silent, and the staleness
+     * watchdog reconnects with the resume offset — the transfer
+     * self-heals instead of needing a reply retry path here */
+    sock.write((const uint8_t*)reply, reply_len);
+}
+
 static void process_line(char *line)
 {
     static PsramAllocator alloc;
@@ -137,6 +199,15 @@ static void process_line(char *line)
     }
     if ((doc["v"] | 0u) != 1u) {
         Serial.println("[push] unknown contract version - line dropped");
+        return;
+    }
+
+    /* OTA lines ride the same socket (spec-ota) and are routed BEFORE
+     * the screen-state handling: an ota line carries no screen fields,
+     * so falling through would zero the dashboard once per chunk. The
+     * probe is one key lookup on the already-parsed document. */
+    if (!doc["ota"].isNull()) {
+        handle_ota_line(doc);
         return;
     }
 
@@ -195,7 +266,16 @@ static void process_line(char *line)
     }
 
     /* bounded lock: a wedged LVGL task must never freeze the data layer —
-     * skip the UI update this second instead of waiting forever */
+     * skip the UI update this second instead of waiting forever.
+     *
+     * While a transfer is in progress the full-screen update view owns
+     * the screen (spec-ota "Board UI", amended 2026-11-28): the lines
+     * still parse — they feed the staleness watchdog, and chunk lines
+     * refresh it too — but the live dashboard must not redraw behind
+     * the view. The new image's boot re-seeds the dashboard from the
+     * live stream; a reject ends the view and normal updates resume. */
+    if (ota_receiver_progress(nullptr, nullptr)) return;
+
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) == ESP_OK) {
         dashboard_ui_set_solar(watts_now, wh_today, peak, wh_7day, upd);
         dashboard_ui_set_chart(kwh);
@@ -210,6 +290,11 @@ static void process_line(char *line)
 static void feed_byte(uint8_t c)
 {
     if (c == '\n') {
+        /* an oversized line has been incrementing line_len PAST the
+         * buffer while eating bytes; clamp before the NUL write so it
+         * stays in bounds (the truncated line is dropped by the length
+         * check below anyway — the parser never sees it) */
+        if (line_len > LINE_BUF_LEN - 1) line_len = LINE_BUF_LEN - 1;
         if (line_len > 0 && line_buf[line_len - 1] == '\r') line_len--;
         line_buf[line_len] = '\0';
         if (line_len > 0) process_line(line_buf);
@@ -257,6 +342,36 @@ static void report_link(bool up)
     dashboard_ui_set_link(up);
     esp_lv_adapter_unlock();
     link_reported = up;
+}
+
+/* OTA update view: same edge-triggered, bounded-lock contract as
+ * report_link. The desired state is probed fresh from the receiver
+ * each tick (a RAM-flag compare when idle) so BOTH the transfer edges
+ * and the percent changes flow through here — the ota line handler
+ * above carries zero UI work, and a lock timeout re-drives the
+ * transition on the next tick (the view can never lag an edge). */
+static int ota_view_reported = DASH_OTA_VIEW_OFF;
+static uint8_t ota_view_pct_reported = 0;
+
+static void report_ota_view(void)
+{
+    uint32_t received = 0, size = 0;
+    bool active = ota_receiver_progress(&received, &size);
+    const char* fw = nullptr;   /* the incoming release identity for the view title */
+    if (active) ota_receiver_resume(&fw, nullptr);
+    int want = active ? DASH_OTA_VIEW_ACTIVE : DASH_OTA_VIEW_OFF;
+    uint8_t pct = 0;
+    if (active && size > 0)
+        pct = (uint8_t)(received >= size ? 100 : received * 100 / size);
+    if (want == ota_view_reported && pct == ota_view_pct_reported) return;
+    if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) != ESP_OK) {
+        Serial.println("[push] ui lock TIMEOUT - ota view update retried next tick");
+        return;   /* edge NOT consumed — retry on the next tick */
+    }
+    dashboard_ui_set_ota_view(want, pct, fw);
+    esp_lv_adapter_unlock();
+    ota_view_reported = want;
+    ota_view_pct_reported = pct;
 }
 
 /* ---------- public API ---------- */
@@ -332,6 +447,7 @@ void push_client_tick(void)
             Serial.println("[push] connecting to push server...");
             if (sock.connect(PUSH_SERVER_HOST, PUSH_SERVER_PORT)) {
                 Serial.println("[push] linked — reading 1 s push stream");
+                send_hello();   /* every (re)connect announces the build */
                 line_len = 0;
                 last_line_ms = millis();   /* grace period starts now */
                 enter_state(LINKED);
@@ -372,4 +488,15 @@ void push_client_tick(void)
     /* every exit path: reflect link health on the header pill (LINKED is
      * up; the first boot handshake is tolerated; everything else alarms) */
     report_link(state == LINKED || (state == WIFI_CONNECTING && boot_grace));
+
+    /* OTA: reconcile the update view's state/percent (a no-op compare
+     * when idle), then pump the pending-verify self-validation — a RAM-
+     * flag early-out on every boot that did not arrive via OTA, and a
+     * couple of compares otherwise; never any radio or UI work. */
+    report_ota_view();
+    ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
+
+    /* a verified complete leaves the reboot flagged by the receiver's
+     * seam: run it now — after the done status line above has gone out */
+    ota_board_reboot_pump();
 }

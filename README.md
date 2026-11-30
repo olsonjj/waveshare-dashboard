@@ -106,16 +106,48 @@ Remove this workaround once a tagged ESP-IDF release and an
 arduino-esp32 core (3.3.13+) ship the fix upstream (it's already on
 `release/v5.5`, not yet tagged).
 
+## OTA updates
+
+Push a tag and a linked board updates itself. CI
+([`.github/workflows/release.yml`](.github/workflows/release.yml))
+builds the firmware at the tagged commit — identity `<tag>-g<sha7>`,
+with `firmware/include/secrets.h` generated from repository secrets —
+and attaches `firmware.bin` to the GitHub Release. The push server
+(`[ota]` in `server/config.toml`) fetches and SHA-256-verifies the asset
+once, caches it under `server/data/ota/`, and streams it as paced
+base64 chunks on the same 1 s push socket to any board whose hello
+reports a different identity. The board writes the inactive OTA slot,
+verifies the hash, reboots itself, and marks the image valid after a
+sustained clean stream — a bad image rolls back via the bootloader. The
+board still has no TLS/DNS/GitHub path: every byte arrives on the socket
+it already holds.
+
+Knobs (see `server/config.example.toml`): `enabled` (default off),
+`mode` (`"auto"` offers, `"log-only"` only logs), `repo`/`tag`/`asset`,
+and `chunk_size`/`ack_window` — the radio-pacing pair, tuned against
+the panel-ghosting threshold. Auto mode is switched on only with the
+pacing evidence from the runbook.
+
+CI needs the repository secrets `FW_WIFI_SSID`, `FW_WIFI_PASS`, and
+`FW_PUSH_SERVER_HOST` (plus optional `FW_PUSH_SERVER_PORT`, default
+8421) to generate the gitignored `firmware/include/secrets.h` at
+build time.
+
+Manual USB flashing (`just fw-flash`) remains the bootstrap/recovery
+path. Full detail: [docs/OTA_VALIDATION.md](docs/OTA_VALIDATION.md)
+(the runbook: local-seed chain, CI releases, the pacing experiment, the
+hands-off demo) and [specs/spec-ota.md](specs/spec-ota.md).
+
 ## Status
 
 - [x] Bring-up (screen, touch, flashing) — 2024-11
 - [x] LVGL dashboard UI (Solar tab live; tab 2 reserved for the upcoming
       Settings tab — the on-device GitHub idea is retired,
-      `spec-settings-tab.md`)
+      `specs/spec-settings-tab.md`)
 - [x] History tab: server retains past days in SQLite, pushes trailing
       30-day daily + 26-week Mon-Sun totals on the same `"v": 1` line
       (additive `history_days_kwh` / `history_weeks_kwh`); board renders
-      Daily/Weekly bar charts + summary cards (`spec-history-tab.md`)
+      Daily/Weekly bar charts + summary cards (`specs/spec-history-tab.md`)
 - [x] Push rearchitecture: board = pure renderer, host = Rust push
       service; radio airtime = ~1 s connect + ms receives
 - [x] 96-bucket (15-minute) generation bar chart, from the push stream

@@ -24,6 +24,8 @@
 
 #include "esp_lv_adapter_arduino.h"
 #include "dashboard_ui.h"
+#include "fw_version.h"
+#include "ota_board.h"
 #include "push_client.h"
 
 using namespace esp_panel::drivers;
@@ -45,6 +47,9 @@ void setup()
     Serial.setTxBufferSize(4096);
     Serial.begin(921600);
     Serial.println("solar dashboard start");
+    /* release identity (generated pre-build; spec-ota): boot log + the
+     * hello line are the two places a build announces itself */
+    Serial.printf("[fw] %s\n", FW_VERSION_IDENT);
 
     /* TZ must be set before any localtime()/mktime() use */
     setenv("TZ", TZ_PACIFIC, 1);
@@ -104,6 +109,13 @@ void setup()
     Serial.printf("[s4] adapter started\n");
 
 #ifndef DBG1_NO_WIFI
+    /* OTA first: binds the receiver's seams (PSRAM staging sink,
+     * SHA-256, reboot) and reads the running partition's pending-verify
+     * state, before the push client exists to feed it lines. The board
+     * lib's backlight driver goes to the install phase first — the
+     * commit pass blanks the panel through it (ticket 05). */
+    ota_board_set_backlight(board->getBacklight());
+    ota_board_init();
     push_client_init();
 #else
     Serial.println("[dbg1] data layer disabled (glitch experiment)\n");
