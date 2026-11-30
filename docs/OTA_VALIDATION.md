@@ -307,6 +307,42 @@ image on every reset).
    for).
 6. Restore `main.cpp` and re-run step 2 to leave the board healthy.
 
+**Automated recovery variant (ticket 07 — task-WDT self-reset,
+PROCEDURE READY — HARDWARE DRILL PENDING (owner, on-device session)):**
+the same drill, but nobody touches the board's power: ticket 07 arms
+the task watchdog as the FIRST thing in `setup()` (`[wdt] armed — task
+WDT 120 s, panic on, loopTask + idle-CPU0 subscribed` right at the top
+of the boot log), so a hung image resets itself — which, for a
+pending-verify image, is exactly the restart that makes the loader roll
+back. Expected timeline on the poison image (all hands-free):
+
+1. Step 3 items 1–3 run as written: the board installs `brokenx`,
+   reboots into pending-verify, prints the two `[ota]` lines, and then
+   hangs in the scratch `while(true)`. NO serial heartbeat follows
+   (`[hb]` lines stop), the screen stays dark, the feed
+   (`esp_task_wdt_reset()` at the top of `loop()`) stops.
+2. After `BOOT_WDT_TIMEOUT_MS` = 120 s (the hang-out of the WDT, not a
+   magic number: >120 s of silence, comfortably over ticket 05's 60 s
+   commit dark-minute), the TWDT times out and, with
+   `trigger_panic`, panics — the serial log shows the WDT timeout
+   ("Task watchdog got triggered" naming the blocked loopTask) plus
+   the panic backtrace, then the reset.
+   This replaces step 3's item 4 manual power-cycle.
+3. The reset is the rollback trigger: the boot that follows is the
+   SECOND pending boot — item 4's observations carry over unchanged
+   (`[ota] 2 pending boots without validation — corrupting the entry
+   CRC, rebooting to the previous slot`), so from here the recovery is
+   purely ticket-08's app-level machinery and the acceptance proof is
+   the next boot running the PREVIOUS `[fw]` build.
+4. On that healthy next boot the console shows the new top-of-boot
+   `[wdt] armed ...` line again — the marker that the watchdog armed on
+   every image, not just the drill build.
+
+Note the coverage boundary (docs/NOTES.md 2026-12-02): the WDT watches
+process liveness, not rendering — this drill covers the hang case
+(loop task blocked); a frozen render path with the loop still ticking
+is NOT covered and stays out of scope for ticket 07.
+
 **Variants worth one extra run each (optional):**
 
 - **Linked-but-never-validating (the give-up window):** this is NOT

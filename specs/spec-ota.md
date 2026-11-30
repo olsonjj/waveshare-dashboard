@@ -349,3 +349,19 @@ history tab's device-verified flow:
 - **First-session update**: the very first OTA offering will arrive over a
   manually-flashed build — the manual flash workflow (`just fw-flash`) is
   not retired, just demoted to the bootstrap/failure path.
+- **Residual risks (recorded honestly, not fixed):**
+  - **Validate-then-hang loop (ticket 07, out of scope per the ticket):**
+    an image that passes self-validation (links, 60 s clean stream — the
+    marker clears, the otadata entry lands VALID) and *then* hangs will
+    be reset by the ticket-07 task WDT into **itself forever** (~2 min
+    cadence): the bootloader only rolls back un-validated images, and
+    ticket 08's boot-attempt counter only increments on pending-marker
+    boots (the "Hung image" bullet in the rollback section) — a
+    validated image owns no rollback mechanism. Breaking that loop needs
+    boot-count logic for validated images or the anti-rollback hardware
+    counters (Secure Boot territory, also out of scope, listed above).
+    The self-validation gate (linked socket + sustained clean stream,
+    ota_selfcheck.h) is the mitigation-of-record: a hung-at-boot image
+    can never reach it, so the common bad-image shape stays covered by
+    the ticket-08/09 rollback; only "validated in one boot, wedged in a
+    later one" slips through, for now by design.

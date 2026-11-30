@@ -628,3 +628,32 @@ tagged IDF release + arduino-esp32 3.3.13+ ship the fix) in
 from the 11-18 handoff are moot. Side effect: this closes the Step 1
 PERFORMANCE.md follow-up "eyeball the panel" — the residual risk it
 worried about is the bug that no longer exists.
+
+## 2026-12-02: Boot watchdog (ticket 07) — scope decision
+
+The ticket-07 task watchdog watches **process liveness, not rendering**:
+
+- It trips on anything that blocks the loop task (the feeder) — hang in
+  `setup()`, wedged Wi-Fi/stack call, mutex wait, `while(true) delay()` —
+  and on **core-0 CPU starvation** (an idle-subscribed task starves the
+  core-0 idle; the Arduino core ships `CHECK_IDLE_TASK_CPU0=y`, panic on).
+  A core-1 starver/hang is caught only because the loopTask itself is
+  (newly) WDT-subscribed and misses its feeds.
+- It does **NOT** catch a frozen render path (LVGL task or RGB scanout DMA
+  wedged while the loop keeps ticking at 10 Hz — the WDT stays fed and the
+  screen stays frozen). There is no GPU; the display pipeline feeds itself.
+  That class stays the job of the app-level machinery (15 s staleness
+  watchdog, 3 min transfer-stall abort), which recovers the connection but
+  never resets the board. Feed-from-the-render-path would convert it to a
+  display-liveness watchdog — out of scope for ticket 07.
+- **Latency trade-off (review 2026-12-02, recorded honestly):** the TWDT is
+  ONE instance with ONE timeout — reconfiguring 5 s → 120 s slows
+  *everything* it covers, including the vendor's core-0 idle starvation
+  trip. Core-0 detection latency moves 5 s → 120 s (unavoidable without
+  restructuring ticket 05's commit path, which the ticket rejected in
+  favor of the generous timeout).
+- **Deliberate semantic change to the setup() failure spin-loops:**
+  main.cpp's `while(true){delay(1000);}` handlers for board-init/LCD
+  failure used to sit forever; now they WDT-reset after 120 s — a
+  self-retry cycle for a VALID image, and (safe bias) a rollback for a
+  pending-verify one. Called out deliberately, not left a side effect.
