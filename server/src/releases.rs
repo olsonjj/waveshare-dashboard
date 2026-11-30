@@ -1,23 +1,10 @@
-//! releases.rs — GitHub Release fetcher, SHA-256 verifier, and local cache.
-//!
-//! The wired side of OTA (spec-ota "Who fetches what"): CI attaches the
-//! built firmware binary to a GitHub Release; this module downloads it
-//! via an injected HTTP transport, verifies the download's SHA-256
-//! against the digest GitHub reports for the asset, and caches it beside
-//! the SQLite data directory — the decision module (`ota.rs`) only ever
-//! offers bytes that came through this verification. A hash mismatch or
-//! corrupt download is rejected and NEVER cached.
-//!
-//! The release identity (`fw`, `"<tag>-g<short-sha>"`) is composed from
-//! the release's `target_commitish` so it matches what the flashed
-//! binary reports in its next hello (firmware `pre_build_version.py`
-//! composes the same identity at build time) — an exact match, or the
-//! server would re-offer a successfully updated board forever.
-//!
-//! The transport is a trait so the whole path is fixture-tested without
-//! the GitHub API; the real impl is plain reqwest against the public
-//! releases endpoint (no GitHub-API crate needed for one GET + one
-//! asset download).
+//! releases.rs — GitHub Release fetcher, SHA-256 verifier, and local
+//! cache (spec-ota "Who fetches what"). Downloads via an injected HTTP
+//! transport, verifies the asset's SHA-256 against GitHub's reported
+//! digest before anything is cached, and composes the release identity
+//! ("<tag>-g<short-sha>") from `target_commitish` to match what
+//! `pre_build_version.py` bakes into the binary — or the server would
+//! re-offer a successfully updated board forever.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,13 +14,12 @@ use serde::{Deserialize, Serialize};
 use crate::ota::CachedRelease;
 
 /// Injected HTTP transport: one GET, body bytes or a human-readable
-/// error. The real impl follows redirects (asset downloads redirect to
-/// a CDN); fixture tests map URLs to canned bodies.
+/// error (fixture tests map URLs to canned bodies; the real impl follows
+/// redirects to the CDN).
 pub trait ReleaseTransport {
     fn get(&self, url: &str) -> Result<Vec<u8>, String>;
 }
 
-/// The real transport: reqwest against GitHub (TLS, redirects, timeout).
 pub struct HttpTransport {
     http: reqwest::blocking::Client,
 }
@@ -41,7 +27,7 @@ pub struct HttpTransport {
 impl HttpTransport {
     pub fn new() -> Self {
         let http = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(60)) // multi-MB asset downloads
+            .timeout(std::time::Duration::from_secs(60))  // multi-MB asset downloads
             .build()
             .expect("reqwest client builds");
         HttpTransport { http }
@@ -54,7 +40,7 @@ impl ReleaseTransport for HttpTransport {
             .http
             .get(url)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "solar-push-server") // GitHub requires one
+            .header("User-Agent", "solar-push-server")  // GitHub API requires one
             .send()
             .map_err(|e| format!("request to {url} failed: {e}"))?;
         if !resp.status().is_success() {
@@ -91,7 +77,6 @@ impl ReleaseSource {
     }
 }
 
-// the GitHub releases API response, only the fields we use
 #[derive(Deserialize)]
 struct ReleaseApi {
     #[serde(default)]
@@ -106,14 +91,12 @@ struct AssetApi {
     name: String,
     #[serde(default)]
     browser_download_url: String,
-    /// GitHub's asset digest, `"sha256:<hex>"` — the expected hash the
-    /// downloaded bytes are verified against before anything is cached.
+    /// GitHub's asset digest, `"sha256:<hex>"` — the download's verification target.
     #[serde(default)]
     digest: String,
 }
 
-/// SHA-256 of `data`, lowercase hex — the exact string the offer line's
-/// `sha256` field carries (the board verifies the flashed image with it).
+/// SHA-256 of `data` as lowercase hex — the offer line's `sha256` field.
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(data);
@@ -128,12 +111,10 @@ fn is_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Download and verify the release binary for `src`.
-///
-/// Rejected (never returned, never cached) on: metadata fetch failure,
-/// unknown release asset, an asset without a sha256 digest, an empty or
-/// hash-mismatched download, or a release whose `target_commitish` is
-/// not a commit sha (the build identity could not be composed).
+/// Download and verify the release binary for `src`; rejected (never
+/// returned, never cached) on metadata failure, unknown asset, missing
+/// digest, empty/hash-mismatched download, or a non-commit
+/// `target_commitish`.
 pub fn fetch_release(
     transport: &dyn ReleaseTransport,
     src: &ReleaseSource,
@@ -172,7 +153,6 @@ pub fn fetch_release(
             src.asset
         ));
     }
-    // same composition as pre_build_version.py: <tag>-g<short-sha>
     let fw = format!("{}-g{}", src.tag, &rel.target_commitish[..7]);
     Ok(CachedRelease { fw, sha256_hex: hex, bytes })
 }
@@ -181,16 +161,14 @@ pub fn fetch_release(
 // cache
 // ---------------------------------------------------------------------------
 
-/// Where the verified image lands: an `ota/` directory beside the SQLite
-/// db (db "data/solar.db" -> "data/ota"), so the whole data dir stays
-/// one gitignored unit.
+/// Where the verified image lands: an `ota/` directory beside the SQLite db.
 pub fn cache_dir(db_path: &str) -> PathBuf {
     match Path::new(db_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     {
         Some(parent) => parent.join("ota"),
-        None => PathBuf::from("ota"), // bare filename: "ota" in the cwd
+        None => PathBuf::from("ota"),
     }
 }
 
@@ -202,18 +180,15 @@ fn cache_meta(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}.json"))
 }
 
-/// Identity + verified hash, persisted beside the image so a restart can
-/// reload the release without touching GitHub. The image bytes are
-/// re-hashed on every load and must match — the sidecar is bookkeeping,
-/// never a source of trust.
+/// Identity + verified hash, persisted beside the image; the bytes are
+/// re-hashed on every load, so this is bookkeeping, never a source of trust.
 #[derive(Serialize, Deserialize)]
 struct CacheMeta {
     fw: String,
     sha256: String,
 }
 
-/// Persist a verified release. Only called with an image that passed
-/// `fetch_release`'s digest check — nothing unverified is ever written.
+/// Persist a verified release (only ever called post digest-check).
 pub fn store_release(dir: &Path, tag: &str, rel: &CachedRelease) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create cache dir {}: {e}", dir.display()))?;
     fs::write(cache_bin(dir, tag), &rel.bytes)
@@ -252,7 +227,7 @@ pub fn load_cached_release(dir: &Path, tag: &str) -> Result<Option<CachedRelease
     Ok(Some(CachedRelease { fw: meta.fw, sha256_hex: meta.sha256, bytes }))
 }
 
-/// Whether `ensure_cached_release` served from disk or from the network.
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CacheOutcome {
     CacheHit,

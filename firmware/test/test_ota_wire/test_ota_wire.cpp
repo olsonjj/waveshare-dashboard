@@ -1,11 +1,8 @@
 /*
  * test_ota_wire.cpp — host unit tests for the pure ota-line dispatcher
- * (src/ota_wire.cpp): parsed line in → exact reply bytes out, driven
- * through the REAL receiver state machine (src/ota_receiver.cpp) with
- * in-memory seam fakes. Pins the wire-level half of the spec-ota
- * contract the server's integration test exercises from the other
- * end: accepted / ack / done / rejected+detail reply lines, and
- * tolerance of unknown future ops.
+ * (src/ota_wire.cpp), driven through the real receiver with seam fakes:
+ * exact reply bytes for accepted/ack/done/rejected, and tolerance of
+ * unknown future ops.
  */
 #include <unity.h>
 
@@ -19,11 +16,9 @@
 #include "ota_receiver.h"
 #include "ota_wire.h"
 
-/* shared fakes + helpers (test/test_support_ota.h, `-I test` in env:native) */
 #include "test_support_ota.h"
 
-/* Route one message and hand back its reply line (empty string when
- * the op was unknown). */
+
 static std::string route(const OtaWireMsg& msg)
 {
     char reply[OTA_WIRE_REPLY_MAX];
@@ -76,12 +71,10 @@ void setUp(void)
 }
 void tearDown(void) {}
 
-/* 1. A full happy-path transfer: offer → accepted, chunks → acks with
- *    the running offset, complete → done — the exact reply bytes the
- *    server's fake-board integration test consumes from the wire. */
+/* 1. The full happy path: offer → accepted, chunks → acks, complete → done. */
 void test_happy_path_reply_lines(void)
 {
-    const char* image = "ABCDEFGHIJ";   /* 10 bytes */
+    const char* image = "ABCDEFGHIJ";
     std::string sha = sha_hex_of(payload_of(image));
 
     OtaWireMsg offer = offer_msg("v1.2.3-gabcdef1", 10, sha.c_str());
@@ -105,9 +98,7 @@ void test_happy_path_reply_lines(void)
     TEST_ASSERT_EQUAL_INT(1, g_reboot.requests);
 }
 
-/* 2. Every reject replies ota_status rejected with the receiver's
- *    detail word — never a bare enum, never silence (the receiver
- *    header's contract; the server arms backoff on this line). */
+/* 2. Every reject replies rejected with a detail word. */
 void test_rejects_reply_status_with_detail_word(void)
 {
     /* malformed offer: bad digest hex */
@@ -135,12 +126,10 @@ void test_rejects_reply_status_with_detail_word(void)
     TEST_ASSERT_EQUAL_STRING(
         "{\"v\":1,\"ota_status\":{\"result\":\"rejected\",\"detail\":\"hash mismatch\"}}\n",
         route(complete_msg()).c_str());
-    TEST_ASSERT_EQUAL_INT(0, g_reboot.requests);   /* never on a bad image */
+    TEST_ASSERT_EQUAL_INT(0, g_reboot.requests);
 }
 
-/* 3. A rejected chunk leaves the transfer alive and the NEXT chunk
- *    still acks — the dispatcher's rejects are the receiver's
- *    non-fatal ones. */
+/* 3. A rejected chunk leaves the transfer alive. */
 void test_bad_offset_chunk_then_recovery(void)
 {
     const char* image = "ABCDEF";
@@ -159,8 +148,7 @@ void test_bad_offset_chunk_then_recovery(void)
                              route(right).c_str());
 }
 
-/* 4. Unknown future op: tolerated, ignored, zero reply bytes, and no
- *    transfer state touched (additive contract at op granularity). */
+/* 4. Unknown future op: ignored, zero reply bytes, no state touched. */
 void test_unknown_op_is_ignored_without_reply(void)
 {
     const char* image = "ABC";
@@ -174,11 +162,11 @@ void test_unknown_op_is_ignored_without_reply(void)
     size_t len = 99;
     TEST_ASSERT_FALSE(ota_wire_route(&future, reply, sizeof(reply), &len));
 
-    /* null op (no ota object / no op key) is the same non-event */
+
     OtaWireMsg none = {};
     TEST_ASSERT_FALSE(ota_wire_route(&none, reply, sizeof(reply), &len));
 
-    /* the started transfer is untouched and still completes */
+
     std::string resume_b64 = b64_of("ABC");
     OtaWireMsg c = chunk_msg(0, resume_b64.c_str());
     TEST_ASSERT_EQUAL_STRING("{\"v\":1,\"ota_ack\":{\"offset\":3}}\n",
@@ -188,13 +176,9 @@ void test_unknown_op_is_ignored_without_reply(void)
         route(complete_msg()).c_str());
 }
 
-/* 5. Line-buffer math: every reply the dispatcher can emit — including
- *    the longest detail word — fits OTA_WIRE_REPLY_MAX with room, so
- *    the replies can never overflow push_client's 4096-byte buffer. */
+/* 5. Every reply the dispatcher can emit fits OTA_WIRE_REPLY_MAX. */
 void test_reply_lines_fit_the_reply_buffer(void)
 {
-    /* drive every distinct reject outcome reachable through the
-     * dispatcher and assert each reply length against the cap */
     const OtaOutcome rejects[] = {
         OTA_REJECT_HASH_MISMATCH, OTA_REJECT_TRUNCATED, OTA_REJECT_WRITE_ERROR,
         OTA_REJECT_BAD_OFFSET, OTA_REJECT_MALFORMED_CHUNK,
@@ -206,17 +190,14 @@ void test_reply_lines_fit_the_reply_buffer(void)
     for (size_t i = 0; i < sizeof(rejects) / sizeof(rejects[0]); i++) {
         char reply[OTA_WIRE_REPLY_MAX];
         size_t len = 0;
-        /* craft each outcome with the op that can produce it: offer for
-         * the offer-time rejects, complete for the verify-time ones,
-         * chunk for the chunk ones — the detail word is what matters */
+        /* drive each outcome with its producing op */
         OtaWireMsg m = {};
         switch (rejects[i]) {
         case OTA_REJECT_HASH_MISMATCH:
         case OTA_REJECT_TRUNCATED:
             m.op = "complete";
-            /* seed a truncated-but-verified-size-less transfer: offer 2
-             * bytes, no chunks — complete rejects truncated; then a
-             * second pass with a wrong digest rejects hash mismatch */
+            /* a 2-byte offer with no chunks: truncated; wrong digest:
+             * hash mismatch */
             if (rejects[i] == OTA_REJECT_TRUNCATED) {
                 OtaWireMsg off = offer_msg("v1.0.0-g0000000", 2, sha.c_str());
                 route(off);

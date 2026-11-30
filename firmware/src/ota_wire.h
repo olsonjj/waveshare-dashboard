@@ -1,27 +1,16 @@
 /*
- * ota_wire.h — pure ota-line dispatcher: parsed line in, reply line out.
+ * ota_wire.h — pure ota-line dispatcher: parsed line in, reply line
+ * out. The wiring layer (push_client.cpp) extracts the ota object's
+ * JSON fields and hands them here; this routes to the receiver state
+ * machine and formats the ota_ack / ota_status reply line. Pure on
+ * purpose (the receiver's purity pattern), pinned by the native Unity
+ * harness.
  *
- * The socket wiring layer (push_client.cpp) extracts the ota object's
- * fields from the JSON document (ArduinoJson on the board) and hands
- * them here; this module routes them to the pure receiver state
- * machine (ota_receiver.h) and formats the ota_ack / ota_status reply
- * line — pure on purpose (the receiver's purity pattern), so the
- * routing and the exact reply bytes are pinned by the native Unity
- * harness (firmware/test/test_ota_wire/) without any socket or JSON.
- *
- * Reply contract (specs/spec-ota.md wire shapes, and the receiver
- * header's "explicit result of every ota op"):
- *   offer    OK   → {"v":1,"ota_status":{"result":"accepted"}}
- *   offer  reject → {"v":1,"ota_status":{"result":"rejected","detail":"…"}}
- *   chunk    OK   → {"v":1,"ota_ack":{"offset":<bytes received so far>}}
- *   chunk  reject → {"v":1,"ota_status":{"result":"rejected","detail":"…"}}
- *   complete OK   → {"v":1,"ota_status":{"result":"done"}}   (reboot requested)
- *   complete rej. → {"v":1,"ota_status":{"result":"rejected","detail":"…"}}
- *
- * 4096-byte line-buffer math: every reply is a fixed skeleton plus a
- * detail word, all far under OTA_WIRE_REPLY_MAX (128) — the chunk
- * lines themselves are the only large lines on this socket, and the
- * server caps those (OTA_CHUNK_BINARY_MAX).
+ * Reply contract (spec-ota wire shapes):
+ *   offer    OK   → ota_status accepted
+ *   chunk    OK   → ota_ack {offset: bytes received so far}
+ *   complete OK   → ota_status done (reboot requested)
+ *   any reject    → ota_status rejected + detail word
  */
 #ifndef OTA_WIRE_H
 #define OTA_WIRE_H
@@ -29,10 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Largest reply line this module can emit, with headroom over the
- * longest fixed skeleton + detail word ("transfer already in
- * progress"); asserted by a native test so a longer wording added
- * later fails the build's test step, not a board's socket. */
+/* Largest reply line, with headroom; a native test fails the build if
+ * a longer wording is added later. */
 #define OTA_WIRE_REPLY_MAX 128
 
 /* One parsed "ota" object. The wiring layer fills the fields the op

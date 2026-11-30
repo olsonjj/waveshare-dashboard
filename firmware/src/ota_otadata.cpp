@@ -1,17 +1,13 @@
 /*
  * ota_otadata.cpp — pure otadata entry parse/patch (host-testable).
- * See ota_otadata.h for the layout pin, the CRC derivation, and the
- * boot-count policy; no Arduino / ESP-IDF includes belong here — the
- * board glue (ota_board.cpp) owns the esp_partition I/O around these
- * functions.
+ * See ota_otadata.h for the layout pin and CRC derivation; no Arduino /
+ * ESP-IDF includes belong here (ota_board.cpp owns the partition I/O).
  */
 #include "ota_otadata.h"
 
 #include <string.h>
 
-/* Little-endian field loads/stores (the entry is byte-addressed flash
- * content; explicit decode keeps the module endian-clean on any host
- * the native harness runs on). */
+/* explicit LE decode: endian-clean on any host the harness runs on */
 static uint32_t rd32(const uint8_t* p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -28,11 +24,7 @@ static void wr32(uint8_t* p, uint32_t v)
 
 uint32_t ota_otadata_entry_crc(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    /* The ROM's crc32_le(0xFFFFFFFF, seq, 4): the seed convention
-     * pre-XORs, so the effective initial register is 0 and the final
-     * value is XOR 0xFFFFFFFF (header derivation). Reflected
-     * CRC-32/IEEE, byte-at-a-time — 4 bytes, so the table-free loop
-     * is the whole cost. */
+    /* crc32_le(0xFFFFFFFF, seq, 4) == CRC-32/IEEE, init 0, final XOR */
     uint32_t crc = 0;
     for (int i = 0; i < 4; i++) {
         crc ^= entry[OTA_OTADATA_SEQ_OFF + i];
@@ -48,11 +40,7 @@ bool ota_otadata_entry_valid(const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
     const uint32_t seq = rd32(entry + OTA_OTADATA_SEQ_OFF);
     if (seq == 0 || seq == 0xFFFFFFFFu) return false;   /* empty/erased */
     const uint32_t state = rd32(entry + OTA_OTADATA_STATE_OFF);
-    /* the loader's gate as SETTLED BY EXPERIMENT (E2a/E2b/E2c): VALID
-     * boots, PENDING_VERIFY is rejected (ticket 08's fatal assumption),
-     * INVALID/ABORTED rejected (drill debris + disassembly agreement).
-     * Our validity check mirrors it exactly so "the entry we consider
-     * active" is always the entry the loader will actually boot. */
+    /* the loader's settling-by-experiment gate (E2a/E2b/E2c), mirrored */
     if (state == OTA_OTADATA_IMG_PENDING_VERIFY ||
         state == OTA_OTADATA_IMG_INVALID ||
         state == OTA_OTADATA_IMG_ABORTED) {
@@ -81,17 +69,13 @@ uint32_t ota_otadata_stored_crc(
 uint8_t ota_otadata_boot_attempts(
     const uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    /* erased attempts byte (0xff) == zero attempts; every attempt decrements
-     * toward zero — see ota_otadata.h's label-region rationale */
+    /* erased byte (0xff) reads as zero — see ota_otadata.h */
     return (uint8_t)(0xffu - entry[OTA_OTADATA_ATTEMPTS_OFF]);
 }
 
-/* Whether seq a is strictly newer than seq b by THIS module's
- * unsigned-difference convention (wraparound-safe: the difference fits
- * in the lower half of the u32 range). Not a bootloader-verified
- * semantic — the disagreement would need a full u32 seq wrap, which the
- * once-per-install counter never reaches. Equal seqs are "not newer"
- * (corrupt state; the first-seen entry wins the active_index scan). */
+/* seq a strictly newer than b by the unsigned-difference convention
+ * (wraparound-safe; can only disagree with the loader after a full
+ * u32 seq wrap, unreachable — see ota_otadata.h). */
 static bool seq_newer(uint32_t a, uint32_t b)
 {
     return (uint32_t)(a - b) < 0x80000000u && a != b;
@@ -124,17 +108,14 @@ void ota_otadata_arm_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE],
 {
     entry[OTA_OTADATA_PENDING_OFF] = OTA_OTADATA_PENDING_MARKER;
     entry[OTA_OTADATA_ATTEMPTS_OFF] = (uint8_t)(0xffu - attempts);
-    /* state deliberately untouched (ticket 09: the loader boots VALID
-     * and rejects PENDING — the marker, not the state, is our pending
-     * bit); the crc spans only the seq so a recompute keeps the entry
-     * canonical (unchanged value — pinned by test) */
+    /* state untouched (the marker, not the state, is our pending bit);
+     * the crc spans only the seq, so this recompute is a no-op */
     wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
 }
 
 void ota_otadata_clear_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    /* back to indistinguishable-from-core: 0xff marker + 0xff attempts
-     * (writing 0xff to these flash bytes is a true no-op pattern) */
+    /* back to core-written form: 0xff marker + 0xff attempts */
     entry[OTA_OTADATA_PENDING_OFF] = 0xff;
     entry[OTA_OTADATA_ATTEMPTS_OFF] = 0xff;
     wr32(entry + OTA_OTADATA_CRC_OFF, ota_otadata_entry_crc(entry));
@@ -142,10 +123,7 @@ void ota_otadata_clear_pending(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 
 void ota_otadata_corrupt_crc(uint8_t entry[OTA_OTADATA_ENTRY_SIZE])
 {
-    /* the ONLY empirically-proven invalidation on this stack (loader
-     * experiment E2c): a mismatching crc field makes the loader reject
-     * the entry — no state value is touched. The IDF adopt-write then
-     * rebuilds otadata on the fallback boot (self-heal). */
+    /* the one empirically-proven invalidation (E2c) */
     wr32(entry + OTA_OTADATA_CRC_OFF,
          ota_otadata_stored_crc(entry) ^ 0x55AA55AAu);
 }

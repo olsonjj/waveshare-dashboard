@@ -18,10 +18,8 @@ build-release:
 test:
     cd server && cargo test
 
-# Host-side unit tests for the board's pure modules (the native Unity
-# harness, firmware/platformio.ini [env:native] — currently the OTA
-# receiver). Bare `pio test` would target the board env: default_envs
-# governs test too, so pin the native env here.
+# Host-side unit tests for the board's pure modules (native Unity harness).
+
 test-fw:
     cd firmware && pio test -e native
 
@@ -38,14 +36,10 @@ fw-monitor:
     cd firmware && pio device monitor
 
 # Seed the server's OTA release cache — the local-test path for
-# docs/OTA_VALIDATION.md step 1 (no GitHub involved: the cache is the
-# same format the fetcher writes). The recipe BUILDS the image itself
-# with FW_VERSION=<tag> from the current commit — the sidecar's
-# composed identity can then never drift from the bytes in the .bin
-# (a stale artifact built with a dev- identity, or from older edits,
-# would embed an identity that never exact-matches and the server would
-# re-offer it forever). Requires a CLEAN tree: a dirty build's identity
-# carries '-dirty' for the same reason.
+# docs/OTA_VALIDATION.md step 1 (no GitHub involved). Builds the image
+# with FW_VERSION=<tag> from the current commit so the sidecar identity
+# can never drift from the .bin bytes. Requires a CLEAN tree: a dirty
+# build's identity carries '-dirty' and will never exact-match.
 ota-seed tag:
     #!/bin/sh
     set -e

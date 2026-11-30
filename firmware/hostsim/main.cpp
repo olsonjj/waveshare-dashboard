@@ -1,10 +1,7 @@
 /**
- * hostsim/main.cpp — macOS host simulator for the Waveshare dashboard.
- *
- * Renders the SAME dashboard_ui.cpp in an SDL2 window (800x480), then writes
- * raw RGB565 dumps (framebuffer + LVGL snapshot) of each tab for PNG review.
- *
- * Build & run:  ./hostsim/build.sh
+ * hostsim/main.cpp — macOS host simulator: renders the SAME
+ * dashboard_ui.cpp in an SDL2 window (800x480) and writes raw RGB565
+ * dumps of each tab for PNG review. Build & run: ./hostsim/build.sh
  */
 #include <lvgl.h>
 #include <SDL.h>
@@ -15,13 +12,10 @@
 
 #include "dashboard_ui.h"
 
-/* Pin the wall clock for screenshot renders: a README screenshot must
- * be internally consistent (now-line inside the current bar, header clock
- * matching the data), regardless of when the sim runs. Interposing
- * libc time() for the whole executable does that; the fixed epoch is
- * 2026-11-15 14:35:00 PST (1794782100). Sim-only; the firmware binary
- * is untouched by this file. extern "C" is required: without it the
- * definition name-mangles and dashboard_ui.o binds to libc's time. */
+/* Pin the wall clock so README screenshots stay internally consistent
+ * no matter when the sim runs (the pinned epoch is 2026-11-15 14:35 PST).
+ * extern "C" required: unlabeled, this definition mangles and
+ * dashboard_ui.o binds to libc's time. */
 extern "C" time_t time(time_t *t)
 {
     time_t fixed = 1794782100;
@@ -79,7 +73,7 @@ static void snap(const char *path)
     lv_img_dsc_t *img = lv_snapshot_take(lv_scr_act(), LV_IMG_CF_TRUE_COLOR);
     if (!img) { fprintf(stderr, "snapshot failed\n"); exit(1); }
     FILE *f = fopen(path, "wb");
-    fwrite(&img->header, 1, sizeof(img->header), f);   /* 4-byte header */
+    fwrite(&img->header, 1, sizeof(img->header), f);
     int w = W, h = H;
     fwrite(&w, 1, 4, f);
     fwrite(&h, 1, 4, f);
@@ -128,10 +122,7 @@ static const char *cls_name(const lv_obj_class_t *c)
 
 int main(int argc, char **argv)
 {
-    /* Pin the timezone as well: the History tab derives its date labels
-     * (x-axis, BEST DAY/WEEK) from localtime, so screenshots must not
-     * depend on the machine they are taken on. The pinned epoch below is
-     * 2026-11-15 14:35:00 America/Los_Angeles. */
+    /* Pin the timezone too: date labels come from localtime. */
     setenv("TZ", "America/Los_Angeles", 1);
     tzset();
 
@@ -160,13 +151,10 @@ int main(int argc, char **argv)
     /* run the UI */
     dashboard_ui_init();
 
-    /* canned mid-afternoon sample so screenshots show a POPULATED
-     * dashboard (plausible values, not real): full hours 6..13 (4
-     * quarter-buckets each), partial current hour 14, totals
-     * consistent with the bars */
+    /* canned mid-afternoon sample so screenshots show a populated dashboard */
     {
         float kwh[96];
-        for (int i = 0; i < 96; i++) kwh[i] = -1.0f;   /* -1 = missing */
+        for (int i = 0; i < 96; i++) kwh[i] = -1.0f;
         static const float afternoon[9] = { 0.2f, 0.9f, 1.6f, 2.2f, 2.6f,
                                            2.9f, 2.8f, 1.6f, 0.9f };
         for (int h = 6; h <= 13; h++)
@@ -177,10 +165,8 @@ int main(int argc, char **argv)
         dashboard_ui_set_solar(2400, 15700, 4900, 138500, "02:35 PM");
     }
 
-    /* 30-day / 26-week history sample consistent with the pinned date
-     * (2026-11-15, a Sunday): a few missing days (-1), today partial =
-     * 15.7 kWh live (matches the solar tab), and a partially-recorded
-     * set of weeks with the live Mon-Sun week on the right edge */
+    /* history sample consistent with the pinned date (2026-11-15, a
+     * Sunday): some missing days, today partial, live week at the right */
     {
         static const float days[30] = {
             18.2f, 21.4f, 16.9f, -1.0f, 22.1f, 24.8f, 19.3f, 15.7f,
@@ -194,12 +180,11 @@ int main(int argc, char **argv)
                                      112.9f, 99.5f, 84.1f, 108.8f, 115.4f,
                                      101.2f };
         for (int i = 0; i < 11; i++) weeks[14 + i] = wk[i];
-        weeks[25] = 145.1f;   /* current (partial) Mon-Sun week, live */
+        weeks[25] = 145.1f;   /* current (partial) week, live */
         dashboard_ui_set_history(days, weeks);
     }
 
-    /* 100 frames x 15 ms = 1.5 s: guarantees the 1 Hz coalesce timer
-     * fires at least once so the buffered data lands on screen */
+    /* 1.5 s: guarantees the 1 Hz coalesce timer fires at least once */
     pump_frames(100);
 
     if (argc > 1) dump_tree(lv_scr_act(), 0);

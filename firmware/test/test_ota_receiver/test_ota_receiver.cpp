@@ -1,16 +1,8 @@
 /*
- * test_ota_receiver.cpp — host unit tests for the pure OTA receiver state
- * machine (src/ota_receiver.cpp). Staging sink, SHA-256 and reboot are
- * in-memory fakes behind the module's injected seams; each case pins one
- * behavior the spec (specs/spec-ota.md) demands of the board half of the
- * protocol.
- *
- * Ticket 05 (PSRAM-staged install) reshaped the sink seam: the image is
- * STAGED in the sink during offer/chunk/complete and committed to flash
- * in ONE pass only after a hash-verified complete. The ordering pins
- * therefore target the commit boundary: nothing may reach the sink's
- * "flash" record before a verified complete, and commit() runs exactly
- * once on the success path.
+ * test_ota_receiver.cpp — host unit tests for the pure OTA receiver
+ * (src/ota_receiver.cpp): seam fakes pin the spec behaviors, targeting
+ * the commit boundary (nothing flashes before a hash-verified complete;
+ * commit runs exactly once on success).
  */
 #include <unity.h>
 
@@ -23,7 +15,6 @@
 
 #include "ota_receiver.h"
 
-/* shared fakes + helpers (test/test_support_ota.h, `-I test` in env:native) */
 #include "test_support_ota.h"
 
 /* ---------------- log capture ---------------- */
@@ -134,16 +125,11 @@ void test_offer_starts_transfer_resume_absent_when_idle(void)
     TEST_ASSERT_EQUAL_STRING("v1.2.3-gabcdef1", fw);
     TEST_ASSERT_EQUAL_UINT(0, off);
 
-    /* end idle: this test leaves the transfer open by design, and the
-     * module state must not leak into the next test (each test binds
-     * its own stack fakes — a leaked active transfer would make the
-     * next init abort through a dangling seam pointer) */
+    /* end idle (the leaked transfer would dangle into the next test) */
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
 }
 
-/* 4. In-order chunks are STAGED (store), never flashed: every decoded
- *    byte reaches the sink's staging buffer exactly once, in wire
- *    order; the commit record stays empty until a verified complete. */
+/* 4. In-order chunks are STAGED (store), never flashed. */
 void test_in_order_chunks_staged_not_flashed(void)
 {
     FakeSink s;
@@ -170,13 +156,11 @@ void test_in_order_chunks_staged_not_flashed(void)
     TEST_ASSERT_TRUE(s.committed.empty());
     TEST_ASSERT_EQUAL_INT(0, r.requests);
 
-    /* end idle (see test 3): close the transfer AFTER the pins above */
+    /* end idle (see test 3) */
     TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
 }
 
-/* 5. complete → verify → commit → reboot ONLY on success: a matching
- *    digest commits the staged image in exactly ONE flash pass and
- *    requests exactly one reboot. */
+/* 5. complete → verify → commit → reboot ONLY on success. */
 void test_complete_success_commits_once_and_reboots_once(void)
 {
     FakeSink s;
@@ -205,8 +189,7 @@ void test_complete_success_commits_once_and_reboots_once(void)
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));
 }
 
-/* 6. Hash mismatch → explicit reject, staged image discarded, NO flash
- *    pass at all, NO reboot. */
+/* 6. Hash mismatch → reject, no flash pass, no reboot. */
 void test_hash_mismatch_no_commit_no_reboot(void)
 {
     FakeSink s;
@@ -233,8 +216,7 @@ void test_hash_mismatch_no_commit_no_reboot(void)
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* state cleared */
 }
 
-/* 7. Truncated transfer (complete before size bytes) → reject, no flash
- *    pass, no reboot. */
+/* 7. Truncated transfer → reject, no flash pass, no reboot. */
 void test_truncated_complete_rejects_no_reboot(void)
 {
     FakeSink s;
@@ -255,9 +237,8 @@ void test_truncated_complete_rejects_no_reboot(void)
     TEST_ASSERT_TRUE(s.abort_calls >= 1);
 }
 
-/* 8. In-session reconnect: RAM-only state survives (the staged buffer
- *    included — the server resumes right into it), resume reports the
- *    next expected offset, and the transfer still completes. */
+/* 8. In-session reconnect: RAM state survives, resume reports the
+ *    next expected offset. */
 void test_resume_offset_reported_after_in_session_reconnect(void)
 {
     FakeSink s;
@@ -294,9 +275,7 @@ void test_resume_offset_reported_after_in_session_reconnect(void)
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* progress probe: the update view's data source — false when idle
- * (also the null-pointer "is a transfer active" probe), received/size
- * while one is in flight, false again once it completes. */
+/* progress probe: the update view's data source. */
 void test_progress_tracks_transfer_lifecycle(void)
 {
     FakeSink s;
@@ -331,8 +310,7 @@ void test_progress_tracks_transfer_lifecycle(void)
     TEST_ASSERT_FALSE(ota_receiver_progress(&received, &size));
 }
 
-/* 9. Bad chunk offset (desync/duplicate) → explicit reject, transfer
- *    intact so the server can continue from the right offset. */
+/* 9. Bad chunk offset → reject, transfer intact. */
 void test_bad_offset_chunk_rejected_transfer_kept(void)
 {
     FakeSink s;
@@ -363,10 +341,8 @@ void test_bad_offset_chunk_rejected_transfer_kept(void)
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* 10. Oversized / malformed chunk payloads: more than OTA_CHUNK_BINARY_MAX
- *     decoded bytes, invalid base64, zero-length chunks, and bytes past
- *     the offered size are all rejected without touching the staging
- *     buffer or the offset. */
+/* 10. Oversized / malformed chunk payloads reject without touching
+ *     the staging buffer or the offset. */
 void test_oversized_and_malformed_chunks_rejected(void)
 {
     FakeSink s;
@@ -407,27 +383,20 @@ void test_oversized_and_malformed_chunks_rejected(void)
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_offer("v1.0.0-g0000000", 8,
                            sha_hex_of(payload_of("12345678")).c_str()));
-    /* ack_offset is a per-call out-param written only on OTA_OK: the
-     * caller baselines it per transfer, and no cross-transfer "stale
-     * ack" semantics are defined (ticket 03's wiring sets it fresh
-     * for each chunk it sends). So start this transfer at its own
-     * baseline and pin that a reject never writes it. */
+    /* ack_offset is a per-call out-param; pin that a reject never writes it */
     ack = 0;
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_CHUNK,
         ota_receiver_chunk(0, b64_of("past the end").c_str(), &ack));
     TEST_ASSERT_EQUAL_UINT(0, ack);   /* out-param untouched by the reject */
-    /* the new transfer staged nothing (begin cleared the buffer, the
-     * rejected chunk stored nothing) and nothing was ever flashed */
     TEST_ASSERT_TRUE(s.staged.empty());
     TEST_ASSERT_TRUE(s.committed.empty());
 
-    /* end idle (see test 3): the 8-byte transfer is still open */
+    /* end idle (see test 3) */
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_TRUNCATED, ota_receiver_complete());
 }
 
-/* 11. chunk/complete without a live offer → explicit reject; an offer
- *     before the seams are bound is a wiring-order error with its own
- *     outcome (never misreported as "no transfer in progress"). */
+/* 11. chunk/complete without a live offer → reject; pre-init offer →
+ *     the wiring-order NOT_READY outcome. */
 void test_ops_without_transfer_rejected(void)
 {
     FakeSink s;
@@ -584,12 +553,7 @@ void test_commit_failure_rejects_no_reboot(void)
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* state cleared */
 }
 
-/* 17. Re-init mid-transfer (the board's once-at-boot init makes this
- *     board-unreachable, but the harness binds fresh stack fakes per
- *     test, so the module must survive it deterministically): the
- *     active transfer's staging buffer is freed (abort, not stranded),
- *     the receiver resets to idle, and the same sink accepts a fresh
- *     transfer afterwards. */
+/* 17. Re-init mid-transfer frees the staged buffer and resets to idle. */
 void test_reinit_mid_transfer_frees_staged_buffer(void)
 {
     FakeSink s;
@@ -634,11 +598,7 @@ void test_stall_pump_idle_is_noop(void)
     TEST_ASSERT_EQUAL_INT(0, s.abort_calls);   /* nothing was ever freed */
 }
 
-/* 19. The stall boundary: the pump stamps the clock on its first tick
- *     after the offer, and a quiet transfer under the window is alive.
- *     This is also the stalled-but-reconnecting case — the transfer
- *     must NOT be aborted while the timeout is not exhausted, and it
- *     completes normally afterwards. */
+/* 19. Stall boundary, inside the window: alive; completes normally. */
 void test_stall_under_timeout_transfer_alive_and_completes(void)
 {
     FakeSink s;
@@ -659,7 +619,6 @@ void test_stall_under_timeout_transfer_alive_and_completes(void)
     TEST_ASSERT_TRUE(ota_receiver_progress(nullptr, nullptr)); /* view still up */
     TEST_ASSERT_EQUAL_INT(0, s.abort_calls);
 
-    /* and the transfer still completes normally: chunks flowed again */
     uint32_t ack;
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_chunk(0, b64((const uint8_t*)image, 5).c_str(), &ack));
@@ -670,10 +629,7 @@ void test_stall_under_timeout_transfer_alive_and_completes(void)
     TEST_ASSERT_EQUAL_INT(0, s.abort_calls);   /* the good end, never aborted */
 }
 
-/* 20. The stall boundary, other side: quiet >= the window aborts —
- *     exactly AT the boundary (that is the decision “age >= timeout”),
- *     and it is terminal: sink freed, resume + progress + view dropped,
- *     late chunks rejected with no transfer. */
+/* 20. Stall boundary, at/past the window: terminal abort. */
 void test_stall_at_timeout_aborts_terminal(void)
 {
     FakeSink s;
@@ -694,8 +650,7 @@ void test_stall_at_timeout_aborts_terminal(void)
     TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* hello: no ota_resume */
     TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr)); /* view drops */
 
-    /* terminal: the same tick of silence changed nothing else, late
-     * chunks are plain no-transfer rejects, and the pump stays idle */
+    /* terminal: late chunks are plain no-transfer rejects */
     TEST_ASSERT_FALSE(ota_receiver_transfer_tick(5000 + OTA_TRANSFER_STALL_MS + 1));
     uint32_t ack = 0;
     TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER,
@@ -724,12 +679,12 @@ void test_chunk_resumes_after_quiet_gap_not_aborted(void)
     uint32_t ack;
     TEST_ASSERT_EQUAL_INT(OTA_OK,
         ota_receiver_chunk(0, b64((const uint8_t*)image, 5).c_str(), &ack));
-    /* the pump re-stamps on its next run — at 1000 + STALL - 1, an age
-     * that would have aborted WITHOUT the chunk landing in between */
-    uint32_t t_next = 1000 + OTA_TRANSFER_STALL_MS - 1;
-    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(t_next));   /* re-stamped */
 
-    /* quiet AGAIN from the new stamp: still alive at the last ms, dead at the boundary */
+    /* the pump re-stamps on its next run */
+    uint32_t t_next = 1000 + OTA_TRANSFER_STALL_MS - 1;
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(t_next));
+
+    /* quiet from the new stamp */
     TEST_ASSERT_FALSE(ota_receiver_transfer_tick(t_next + OTA_TRANSFER_STALL_MS - 1));
     TEST_ASSERT_TRUE(ota_receiver_progress(nullptr, nullptr));
     ota_receiver_transfer_tick(t_next + OTA_TRANSFER_STALL_MS - 1);   /* re-stamp */
@@ -743,10 +698,7 @@ void test_chunk_resumes_after_quiet_gap_not_aborted(void)
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* 22. A chunk REJECT is not progress: a malformed (or mis-offset) chunk
- *     must not re-arm the stall clock — a peer stuck sending garbage
- *     while the transfer never advances is still a stalled transfer.
- *     The pump keeps the old stamp and the boundary still fires. */
+/* 22. A chunk REJECT must not re-arm the stall clock. */
 void test_rejected_chunk_does_not_rearm_stall_clock(void)
 {
     FakeSink s;
@@ -773,10 +725,7 @@ void test_rejected_chunk_does_not_rearm_stall_clock(void)
     TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr));
 }
 
-/* 23. A fresh offer AFTER a stall abort starts clean — the re-offer
- *     path the incident recovery relies on: full transfer from byte 0,
- *     new clock, normal completion. (The RAM-only design's honest cost:
- *     the aborted partial is re-sent, not resumed.) */
+/* 23. A fresh offer after a stall abort starts clean from byte 0. */
 void test_offer_after_stall_abort_starts_fresh(void)
 {
     FakeSink s;
@@ -804,9 +753,7 @@ void test_offer_after_stall_abort_starts_fresh(void)
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* 24. The stall clock is wrap-safe (the module's one shared unsigned-
- *     subtraction idiom): a stamp near the millis() rollover with the
- *     next ticks across it must neither abort early nor live forever. */
+/* 24. The stall clock is wrap-safe across millis() rollover. */
 void test_stall_clock_survives_millis_wrap(void)
 {
     FakeSink s;
@@ -828,8 +775,7 @@ void test_stall_clock_survives_millis_wrap(void)
     TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr));
 }
 
-/* 25. Outcome details: every reject has non-empty peer-visible wording
- *     (the ota_status "detail" field must never be a bare enum). */
+/* 25. Outcome details: every reject has non-empty wording. */
 void test_outcome_details_are_words(void)
 {
     const OtaOutcome outcomes[] = {

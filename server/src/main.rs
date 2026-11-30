@@ -64,12 +64,8 @@ fn main() {
         );
     }
 
-    // OTA startup: fetch / verify / cache the configured release and log
-    // it. The verified image is then wired into the connection loop: a
-    // board whose hello reports a different build is offered the update
-    // as paced base64 chunks on this same socket (spec-ota). Any fetch
-    // failure only disables OTA for this run — the 1 s push stream is
-    // unaffected either way.
+    // OTA startup: fetch/verify/cache the configured release; a fetch
+    // failure only disables OTA for this run.
     let mut ota_serve: Option<OtaServeState> = None;
     if cfg.ota.enabled {
         let src = releases::ReleaseSource::from_config(&cfg.ota);
@@ -142,7 +138,6 @@ fn main() {
                 }
                 Err(e) => eprintln!("[poll] {e} — serving cached state"),
             }
-            // first poll runs immediately at startup; then every interval
             let spent = t0.elapsed();
             if spent < Duration::from_secs(interval) {
                 std::thread::sleep(Duration::from_secs(interval) - spent);
@@ -150,7 +145,6 @@ fn main() {
         });
     }
 
-    // TCP pusher: accept loop on this thread
     let listener = match TcpListener::bind(("0.0.0.0", cfg.listen_port)) {
         Ok(l) => l,
         Err(e) => {

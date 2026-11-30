@@ -13,8 +13,8 @@ use solar_push_server::push::serve;
 fn spawn_server() -> (u16, Arc<Mutex<DayState>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().unwrap().port();
-    // use the REAL current local date so the pusher's midnight-rollover
-    // check does not reset the state on its first tick
+    // the REAL current local date, so the pusher's rollover check
+    // doesn't reset the state on its first tick
     let today = solar_push_server::clock::local_parts(solar_push_server::push::now_epoch()).date;
     let state = Arc::new(Mutex::new(DayState::new(&today)));
     let shared = state.clone();
@@ -54,9 +54,9 @@ fn fake_board_receives_wellformed_json_at_1s_cadence() {
     let l1 = read_one_line(&mut reader);
     let first = Instant::now();
     let l2 = read_one_line(&mut reader);
-    let dt = first.elapsed(); // time between line 1 and line 2 arriving
+    let dt = first.elapsed();
 
-    // cadence: ~1 s apart (generous bounds to avoid CI flake)
+    // ~1 s apart, with CI-safe bounds
     assert!(
         dt >= Duration::from_millis(700) && dt <= Duration::from_millis(2500),
         "second line arrived {dt:?} after the first; expected ~1 s"
@@ -117,11 +117,9 @@ fn reconnect_resumes_stream_and_replaces_old_client() {
     assert_eq!(n, 0, "old client connection was closed");
 }
 
-/* ------------------------------------------------------------------ */
-/* OTA: a fake board drives the update protocol over the real socket  */
-/* (specs/spec-ota.md ticket 03 — exact line sequence, screen lines     */
-/* keep flowing mid-transfer, acks pace the chunks, legacy tolerance)  */
-/* ------------------------------------------------------------------ */
+/* OTA: a fake board drives the update protocol over the real socket
+   (spec-ota) — exact line sequence, screen lines interleave, acks pace
+   the chunks, legacy tolerance */
 
 use std::io::Write as _;
 
@@ -129,11 +127,9 @@ use base64::Engine as _;
 use solar_push_server::ota::{CachedRelease, OtaMode, OtaParams};
 use solar_push_server::push::{serve_with_ota, OtaServeState};
 
-/// A fake board's view of one server line, classified.
+/// A fake board's view of one server line.
 enum ServerLine {
-    /// the 1 s screen-state push (the pre-OTA contract, unchanged)
     Screen(serde_json::Value),
-    /// an OTA line: {"v":1,"ota":{"op":...}}
     Ota(serde_json::Value),
 }
 
@@ -148,8 +144,7 @@ fn classify(line: &str) -> ServerLine {
     }
 }
 
-/// Spawn a push server WITH OTA enabled, serving a small test release
-/// with tiny, deterministic pacing (8-byte chunks, window 2).
+/// A push server with OTA enabled: small release, deterministic pacing.
 fn spawn_server_ota(image: Vec<u8>, fw: &str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().unwrap().port();
@@ -201,8 +196,7 @@ impl Board {
         self.send(&format!("{{\"v\":1,\"ota_ack\":{{\"offset\":{offset}}}}}\n"));
     }
 
-    /// Read lines until an OTA one arrives; screen lines seen on the
-    /// way are counted as mid-transfer evidence.
+    /// Read until an OTA line arrives, counting screen lines passed on the way.
     fn next_ota(&mut self) -> serde_json::Value {
         loop {
             let line = read_one_line(&mut self.reader);
@@ -213,8 +207,7 @@ impl Board {
         }
     }
 
-    /// Read lines for a fixed duration, asserting every one is a
-    /// screen line (used to prove the ack window is holding back).
+    /// Read for `secs`, asserting every line that arrives is a screen line.
     fn only_screen_lines_for(&mut self, secs: u64) {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
@@ -226,9 +219,7 @@ impl Board {
         }
     }
 
-    /// Assert NOTHING arrives for the given duration — no screen
-    /// lines, no OTA lines (the install-phase push pause proof: at a
-    /// 1 Hz cadence, an unpaused stream would have landed several).
+    /// Assert nothing arrives for `secs` (install-phase pause proof).
     fn no_lines_for(&mut self, secs: u64) {
         self.reader
             .get_ref()
@@ -255,8 +246,6 @@ impl Board {
             .unwrap();
     }
 
-    /// The board's final status line (what the real board sends after
-    /// its install pass: done on success, rejected on failure).
     fn status(&mut self, result: &str) {
         self.send(&format!("{{\"v\":1,\"ota_status\":{{\"result\":\"{result}\"}}}}\n"));
     }
@@ -270,21 +259,19 @@ const TEST_REL_FW: &str = "v1.2.3-gabcdef1";
 /// and a silent (legacy) connection never seeing an OTA line.
 #[test]
 fn fake_board_receives_exact_ota_sequence_with_screen_lines_interleaved() {
-    // 32-byte image, 8-byte chunks, window 2 (deterministic pacing)
     let image: Vec<u8> = (0u8..32).collect();
     let port = spawn_server_ota(image.clone(), TEST_REL_FW);
 
     let mut board = Board::connect(port);
     board.hello("v0.0.1-goldold");
 
-    // offer: the exact wire shape, verified digest
     let offer = board.next_ota();
     assert_eq!(offer["ota"]["op"], "offer");
     assert_eq!(offer["ota"]["fw"], TEST_REL_FW);
     assert_eq!(offer["ota"]["size"], 32);
     assert_eq!(offer["ota"]["sha256"], solar_push_server::releases::sha256_hex(&image));
 
-    // chunk 1 of the window: offset 0, exact bytes
+    // offset 0 and its exact bytes
     let c0 = board.next_ota();
     assert_eq!(c0["ota"]["op"], "chunk");
     assert_eq!(c0["ota"]["offset"], 0);
@@ -293,24 +280,21 @@ fn fake_board_receives_exact_ota_sequence_with_screen_lines_interleaved() {
         &image[0..8]
     );
 
-    // chunk 2 fills the window
     let c1 = board.next_ota();
     assert_eq!(c1["ota"]["op"], "chunk");
     assert_eq!(c1["ota"]["offset"], 8);
 
-    // THE PACING PROOF: window full, no acks yet — only screen lines for
-    // over a second (a timed or unbounded sender would have kept going)
+    // pacing proof: window full, no acks yet — only screen lines
     board.only_screen_lines_for(2);
 
-    // acks drive the rest of the transfer, one chunk per freed slot.
-    // The sleeps keep the transfer alive across multiple 1 s ticks so
-    // the interleaving assertion below has real evidence to count.
+    // sleeps keep the transfer alive across 1 s ticks so the
+    // interleaving assertion below has evidence to count
     let mut next = 16u32;
     let expected_offsets: Vec<u32> = (0..4).map(|i| i * 8).collect();
     let mut got_offsets = vec![0u32, 8];
     for _ in 2..4 {
-        std::thread::sleep(Duration::from_millis(1100)); // let a screen tick land
-        board.ack(next - 8); // board acks the bytes received so far
+        std::thread::sleep(Duration::from_millis(1100));
+        board.ack(next - 8);
         let c = board.next_ota();
         assert_eq!(c["ota"]["op"], "chunk", "one ack frees exactly one slot");
         assert_eq!(c["ota"]["offset"], next);
@@ -318,32 +302,26 @@ fn fake_board_receives_exact_ota_sequence_with_screen_lines_interleaved() {
         next += 8;
     }
 
-    // the last chunk's bytes complete the image; ack them all
     board.ack(32);
     let complete = board.next_ota();
     assert_eq!(complete["ota"], serde_json::json!({"op": "complete"}));
     assert_eq!(got_offsets, expected_offsets, "exact chunk sequence");
 
-    // screen-state lines kept flowing mid-transfer (the 1 s contract
-    // holds during an update; several seconds were spent mid-transfer)
+    // screen-state lines kept flowing mid-transfer
     assert!(
         board.screen_lines_mid_transfer >= 2,
         "expected screen lines interleaved with the transfer, saw {}",
         board.screen_lines_mid_transfer
     );
 
-    // ticket 05: after `complete` the board is in its install pass
-    // (the real board blocks ~40-60 s and stops reading) — the server
-    // PAUSES its 1 s screen pushes until done/rejected, so nothing at
-    // all may arrive while the "install" runs
+    // after `complete` the install pass runs: hard silence until status
     board.no_lines_for(3);
 
-    // the board finishes its install and reports done: the pushes
-    // resume — the stream is muted for the install, not for good
+    // done resumes the pushes — muted for the install, not for good
     board.status("done");
     let line = read_one_line(&mut board.reader);
     match classify(&line) {
-        ServerLine::Screen(_) => {}   // pushes resumed on `done`
+        ServerLine::Screen(_) => {}
         ServerLine::Ota(v) => panic!("OTA line after done: {v}"),
     }
     board.only_screen_lines_for(1);
@@ -358,7 +336,6 @@ fn silent_connection_receives_zero_ota_lines() {
     let port = spawn_server_ota(image, TEST_REL_FW);
 
     let mut board = Board::connect(port);
-    // never transmits; ~3 s of pushes, all screen state
     let mut screen_seen = 0;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -382,7 +359,6 @@ fn socket_drop_resumes_from_reported_offset() {
     let image: Vec<u8> = (0u8..32).collect();
     let port = spawn_server_ota(image.clone(), TEST_REL_FW);
 
-    // connect, accept the offer, take the first chunk, then DROP
     let mut b1 = Board::connect(port);
     b1.hello("v0.0.1-goldold");
     let offer = b1.next_ota();
@@ -391,8 +367,7 @@ fn socket_drop_resumes_from_reported_offset() {
     assert_eq!(c0["ota"]["offset"], 0);
     drop(b1);
 
-    // reconnect with resume info: next expected byte is 8, and the
-    // server continues from there WITHOUT a new offer
+    // reconnect with resume info at offset 8
     let mut b2 = Board::connect(port);
     b2.send(&format!(
         "{{\"v\":1,\"hello\":{{\"fw\":\"v0.0.1-goldold\",\"ota_resume\":{{\"fw\":\"{TEST_REL_FW}\",\"offset\":8}}}}}}\n"
@@ -425,10 +400,8 @@ fn screen_pushes_resume_after_a_rejected_install() {
     let complete = board.next_ota();
     assert_eq!(complete["ota"]["op"], "complete");
 
-    // install "fails": pushes stay paused until the rejected arrives…
     board.no_lines_for(2);
     board.status("rejected");
-    // …then resume immediately
     let line = read_one_line(&mut board.reader);
     match classify(&line) {
         ServerLine::Screen(_) => {}
@@ -459,15 +432,11 @@ fn push_pause_does_not_outlive_a_dropped_connection() {
     let complete = b1.next_ota();
     assert_eq!(complete["ota"]["op"], "complete");
 
-    // the board goes dark mid-install: EOF while the pause is armed
+    // board goes dark mid-install: EOF while the pause is armed
     drop(b1);
 
-    // a replacement connection must NOT inherit the mute: the accept
-    // clear + reader-exit disarm both end the pause, so the fresh
-    // board's stream flows again within seconds (with the pause still
-    // armed it would stay silent for the full 300 s timeout — the
-    // hello's offer may arrive first, but a SCREEN line within a few
-    // seconds is the proof the pushes are back)
+    // a replacement connection must not inherit the mute: a SCREEN
+    // line within a few seconds proves the pushes are back
     let mut b2 = Board::connect(port);
     b2.hello("v0.0.1-goldold");
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -478,7 +447,7 @@ fn push_pause_does_not_outlive_a_dropped_connection() {
                 saw_screen = true;
                 break;
             }
-            ServerLine::Ota(_) => {}   // the resumed offer is fine to see
+            ServerLine::Ota(_) => {}
         }
     }
     assert!(

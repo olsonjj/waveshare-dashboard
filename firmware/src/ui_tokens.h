@@ -50,7 +50,7 @@ inline lv_color_t color_alert(void)     { return danger(); }
 
 /* -------- radii -------- */
 enum : int {
-    radius_card = 18,    /* panels */
+    radius_card = 18,
     radius_ctrl = 10,    /* chips, small controls */
     radius_pill = 320,   /* >= half height = pill */
 };

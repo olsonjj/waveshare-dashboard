@@ -1,22 +1,10 @@
 /*
- * main.cpp — the board is a pure renderer: socket parse + draw, nothing else.
- *
- * Deliberately NO diagnostic code paths (SNAPSHOT/LVSNAP frame dumps, serial
- * command handler, perf-monitor overlay, heap telemetry): during the
- * RGB-ghost diagnosis the firmware runs workload-minimal so the panel's
- * scan path has no co-stressors to point at (see docs/GHOSTING_INVESTIGATION.md
- * and docs/NOTES.md, 2026-11-19 session). The dump commands live in git
- * history (revert the strip commit to restore them).
- *
- * Periodic work on this board, in full:
- *   - LVGL tick timer (framework) + render/flush of invalidated regions
- *   - task-WDT feed (1/loop tick — ticket 07: loopTask is the feeder;
- *     a hang/starve that blocks or starves it trips the 120 s WDT)
- *   - clock label (1 s), chart now-line (1 s)           [dashboard_ui]
- *   - push stream: read+parse one ~900 B JSON line, update labels/bars,
- *     small redraw + flush (1 s)                        [push_client]
- *   - [hb] heartbeat printf every ~5 s (4 KB TX ring — never spin-waits)
- * Data layer can be compiled out entirely with -DDBG1_NO_WIFI (A/B builds).
+ * main.cpp — the board is a pure renderer: socket parse + draw, nothing
+ * else. During the RGB-ghost diagnosis this firmware runs workload-minimal
+ * (no diagnostic overlays; see docs/GHOSTING_INVESTIGATION.md and
+ * docs/NOTES.md). Periodic work: LVGL render/flush, the task-WDT feed,
+ * 1 s clock/chart/push-stream updates, and a ~5 s [hb] heartbeat.
+ * -DDBG1_NO_WIFI compiles the data layer out (A/B builds).
  */
 #include <Arduino.h>
 #include <esp_display_panel.hpp>
@@ -35,48 +23,30 @@
 using namespace esp_panel::drivers;
 using namespace esp_panel::board;
 
-/* ------------------------------------------------------------------ */
-/* wall clock: TZ only — the pushed epoch is the sole time source      */
-/* ------------------------------------------------------------------ */
-/* The board no longer seeds or syncs its own clock (no build stamp, no
- * serial TIME, no SNTP): the push server's `epoch` field drives the RTC
- * via push_client.cpp (nudged when drift > 5 s). The header clock and
- * the chart now-line render localtime() with TZ=PST8PDT (DST aware). */
+/* The pushed epoch is the sole time source; this is only the TZ
+ * rendering rule (DST-aware), used before any localtime()/mktime(). */
 static const char *TZ_PACIFIC = "PST8PDT,M3.2.0,M11.1.0";
 
 void setup()
 {
-    /* FIRST thing (ticket 07): arm the task watchdog before anything
-     * that can plausibly hang — the earlier it arms, the narrower the
-     * uncovered window (the vendor sdkconfig already initialized the
-     * TWDT at boot with CONFIG_ESP_TASK_WDT_INIT=y and 5 s timeout,
-     * so this is a RECONFIGURE, not an init; the field-by-field init
-     * form is the vendored IDF5 esp_task_wdt.h's C-compatible shape,
-     * used instead of a designated-initializer expression to stay
-     * valid under both C standards and C++).
-     * 120 s clears ticket 05's commit dark-minute (<= 60 s, during
-     * which the loop task blocks and cannot feed the TWDT — the
-     * boot_watchdog.h constants pin that headroom by construction).
-     * idle_core_mask matches the shipped idle posture (CPU0-only,
-     * CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y) — whichever way the
-     * vendored prebuilt reconfigure applies the field, the posture is
-     * the post-call state we intend (review note 2026-11-30); trigger_panic turns
-     * a trip into a real reset. ESP_ERROR_CHECK (the file's idiom for
-     * framework calls it must not skip silently) means an arming
-     * failure aborts — which for a pending-verify image is the safe
-     * bias: the reset rolls it back rather than leaving it unwatched. */
+    /* FIRST thing (ticket 07): reconfigure the boot-time TWDT (the
+     * vendored sdkconfig inits it at 5 s) to the 120 s posture in
+     * boot_watchdog.h so the commit dark-minute (<= 60 s, loop task
+     * blocked) stays inside budget. Field-by-field form stays valid
+     * under both C standards. Idle CPU0 matches the shipped posture;
+     * panic-on turns a trip into a real reset — the rollback path for a
+     * pending-verify image. An arming failure aborts (ESP_ERROR_CHECK):
+     * an unwatched image is the worse failure mode. */
     esp_task_wdt_config_t wdt_cfg;
     wdt_cfg.timeout_ms = BOOT_WDT_TIMEOUT_MS;
     wdt_cfg.idle_core_mask = (1 << 0);
     wdt_cfg.trigger_panic = true;
     ESP_ERROR_CHECK(esp_task_wdt_reconfigure(&wdt_cfg));
-    /* setup() runs inside loopTask — subscribe it as the feeder (the
-     * Arduino core does NOT subscribe loopTask by default; its own
-     * feeds are gated behind enableLoopWDT(), which this replaces) */
+    /* setup() runs inside loopTask: subscribe it as the feeder */
     ESP_ERROR_CHECK(esp_task_wdt_add(xTaskGetCurrentTaskHandle()));
 
-    /* 4 KB TX ring + 921600 baud: Serial.print() never spin-waits on the
-     * 128-byte HW FIFO (see NOTES.md serial hardening rationale) */
+    /* 4 KB TX ring: Serial.print() never spin-waits on the 128-byte FIFO
+     * (NOTES.md serial hardening) */
     Serial.setTxBufferSize(4096);
     Serial.begin(921600);
     Serial.printf("[wdt] armed — task WDT %d s, panic on, loopTask + idle-CPU0 subscribed\n",
@@ -86,7 +56,6 @@ void setup()
      * hello line are the two places a build announces itself */
     Serial.printf("[fw] %s\n", FW_VERSION_IDENT);
 
-    /* TZ must be set before any localtime()/mktime() use */
     setenv("TZ", TZ_PACIFIC, 1);
     tzset();
 
@@ -144,11 +113,9 @@ void setup()
     Serial.printf("[s4] adapter started\n");
 
 #ifndef DBG1_NO_WIFI
-    /* OTA first: binds the receiver's seams (PSRAM staging sink,
-     * SHA-256, reboot) and reads the running partition's pending-verify
-     * state, before the push client exists to feed it lines. The board
-     * lib's backlight driver goes to the install phase first — the
-     * commit pass blanks the panel through it (ticket 05). */
+    /* bind the OTA seams and read pending-verify state before the push
+     * client exists; the backlight driver is handed over for the
+     * install phase (ticket 05) */
     ota_board_set_backlight(board->getBacklight());
     ota_board_init();
     push_client_init();
@@ -167,11 +134,8 @@ void setup()
 void loop()
 {
     static uint32_t n = 0;
-    /* feed the task watchdog (ticket 07) — once per tick, ahead of
-     * everything; the commit dark-minute blocks below this line for up
-     * to 60 s, inside the 120 s budget the arming set */
+    /* feed the WDT first: the commit dark-minute blocks below this line */
     esp_task_wdt_reset();
-    /* LVGL runs in the adapter's own task; don't touch it from here */
 #ifndef DBG1_NO_WIFI
     push_client_tick();
 #endif

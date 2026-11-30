@@ -35,27 +35,25 @@
 
 /* ---------- constants ---------- */
 
-/* Wi-Fi connect timeout; failed attempts back off with the radio OFF
- * (same rationale and ladder as the retired data layer: the RGB refresh
- * path shares core 0 with the radio, so scan/handshake bursts must not
- * hammer it). */
+/* backoff keeps the radio OFF between retries: the RGB refresh path
+ * shares core 0 with the radio, so scan/handshake bursts must not
+ * hammer it (retired data layer's rationale) */
 static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 10UL * 1000UL;
 static const uint32_t backoff_s[] = {15, 45, 120, 300, 900, 1800};
 
-/* Socket reconnect cadence (plain LAN TCP connect: milliseconds of radio). */
+
 static const uint32_t SOCK_RETRY_MS = 10UL * 1000UL;
 
-/* Staleness watchdog: the contract guarantees one line per second, so 15 s
- * of silence means the server died without a FIN/RST (or the path dropped). */
+/* Staleness watchdog: the contract is one line per second, so 15 s of
+ * silence means a dead server or path. */
 static const uint32_t STREAM_STALE_MS = 15UL * 1000UL;
 
 /* Bounded LVGL lock for data->UI calls: a wedged LVGL task must never
  * freeze the data layer — skip/retry the UI update instead. */
 static const TickType_t UI_LOCK_TIMEOUT = pdMS_TO_TICKS(5000);
 
-/* Push contract (server/src/contract.rs): one JSON line per second.
- * 96 float buckets + scalar fields comfortably fit; oversized lines are
- * dropped and logged rather than corrupting the next one. */
+/* one JSON line per second (server/src/contract.rs); oversized lines
+ * are dropped and logged */
 #define N_BUCKETS 96
 static const size_t LINE_BUF_LEN = 4096;   /* hist arrays: ~1.1-1.4 KB lines */
 
@@ -70,9 +68,8 @@ enum PushState {
 };
 
 static PushState state = WIFI_CONNECTING;
-static bool boot_grace = true;   /* only the FIRST Wi-Fi handshake counts as
-                                  * "in progress, don't alarm" (boot); mid-run
-                                  * handshakes after a drop are a real outage */
+static bool boot_grace = true;   /* only the FIRST handshake is "don't
+                                  * alarm"; later ones are real outages */
 static uint32_t state_since_ms = 0;
 static uint32_t next_action_ms = 0;   /* backoff expiry / socket retry */
 static uint32_t wifi_fail_count = 0;
@@ -104,20 +101,16 @@ static void radio_off(void)
 static void radio_up_and_connect(void)
 {
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);          /* beacon-wake power save perturbed the panel */
+    WiFi.setSleep(false);          /* power save perturbed the panel */
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     enter_state(WIFI_CONNECTING);
 }
 
 /* ---------- push line handling ---------- */
 
-/* First-ever board TRANSMIT (spec-ota wire shapes): announce the build
- * identity immediately on connect so the server can compare exact
- * strings and decide on an offer. ota_resume appears only while an
- * in-session transfer is still in flight (RAM-only state in the pure
- * receiver, reported to the server so a mid-transfer socket drop picks
- * up from the received offset instead of byte zero). Hello-less servers
- * are unharmed: a legacy server never reads the socket. */
+/* First-ever board TRANSMIT (spec-ota): the build identity, plus
+ * ota_resume while a transfer is in flight (see ota_receiver.h). A
+ * legacy server simply never reads the socket. */
 static void send_hello(void)
 {
     const char* resume_fw = nullptr;
@@ -130,11 +123,8 @@ static void send_hello(void)
     }
 }
 
-/* The push payload is ~900 B; parsing it on the internal heap adds churn
- * to a pool that runs at ~45 KB free, so the JSON document allocates from
- * PSRAM instead (~5.8 MB free — see GHOSTING_INVESTIGATION §8 telemetry).
- * The document is static and cleared per line, so the pool is reused
- * instead of alloc/free every second. */
+/* JSON document from PSRAM (~45 KB internal free; static, reused per
+ * line rather than alloc/free each second). */
 class PsramAllocator : public ArduinoJson::Allocator {
 public:
     void* allocate(size_t n) override
@@ -150,19 +140,13 @@ public:
 
 /* ---------- OTA line routing (spec-ota wire shapes) ---------- */
 
-/* One parsed "ota" object, routed through the pure dispatcher
- * (ota_wire.cpp) to the receiver, with the reply line (ota_ack /
- * ota_status) sent straight back on the same socket.
- *
- * Radio-quiet: this is the ONLY per-line OTA cost and it exists only
- * while chunks are actually flowing — a board with no transfer in
- * progress never reaches this code (the single ArduinoJson key probe
- * below in process_line is the entire idle cost, once per second).
- * No per-second work was added anywhere for OTA. */
+/* route one parsed "ota" object through ota_wire.cpp and send the reply
+ * back on the same socket; idle board cost is only the key probe in
+ * process_line (once per second) */
 static void handle_ota_line(JsonDocument& doc)
 {
     JsonObjectConst ota = doc["ota"];
-    if (ota.isNull()) return;   /* defensive: process_line checked this */
+    if (ota.isNull()) return;
 
     OtaWireMsg msg = {};   /* zero fields = null fw/b64/sha; the receiver
                             * rejects a malformed op explicitly */
@@ -180,10 +164,8 @@ static void handle_ota_line(JsonDocument& doc)
                       msg.op ? msg.op : "(none)");
         return;
     }
-    /* reply write result deliberately ignored: a failed write stalls the
-     * server's ack window, the stream goes silent, and the staleness
-     * watchdog reconnects with the resume offset — the transfer
-     * self-heals instead of needing a reply retry path here */
+    /* write failure deliberately ignored: silence trips the staleness
+     * watchdog, whose reconnect carries the resume offset — self-heal */
     sock.write((const uint8_t*)reply, reply_len);
 }
 
@@ -202,18 +184,15 @@ static void process_line(char *line)
         return;
     }
 
-    /* OTA lines ride the same socket (spec-ota) and are routed BEFORE
-     * the screen-state handling: an ota line carries no screen fields,
-     * so falling through would zero the dashboard once per chunk. The
-     * probe is one key lookup on the already-parsed document. */
+    /* ota lines are routed before screen-state handling: an ota line
+     * carries no screen fields, so fall-through would zero the dashboard */
     if (!doc["ota"].isNull()) {
         handle_ota_line(doc);
         return;
     }
 
-    /* clock: the pushed epoch is the ONLY time source (no build-stamp
-     * seed, no SNTP — both are retired). Only nudge when drift > 5 s so
-     * the RTC isn't stomped mid-render every second. */
+    /* the pushed epoch is the ONLY time source; nudge only on > 5 s
+     * drift so the RTC isn't stomped mid-render every second */
     time_t epoch = doc["epoch"] | (time_t)0;
     if (epoch > 0) {
         if ((time_t)llabs((long long)(time(nullptr) - epoch)) > 5) {
@@ -222,8 +201,7 @@ static void process_line(char *line)
         }
     }
 
-    /* screen state: the line is COMPLETE — nothing is merged or carried
-     * across lines, so a dropped line costs one second of freshness. */
+    /* the line is COMPLETE — a dropped line costs one second, nothing more */
     uint32_t watts_now = doc["watts_now"] | 0u;
     uint32_t wh_today = doc["wh_today"] | 0u;
     uint32_t peak = doc["watts_peak_today"] | 0u;
@@ -257,7 +235,7 @@ static void process_line(char *line)
         for (int i = 0; i < n; i++) hist_weeks[i] = hwks[i] | (-1.0f);
     }
 
-    /* "last updated" pill: when this line was pushed (local wall time) */
+
     char upd[16] = "--:--";
     if (epoch > 0) {
         struct tm tmv;
@@ -265,15 +243,9 @@ static void process_line(char *line)
         strftime(upd, sizeof(upd), "%I:%M %p", &tmv);
     }
 
-    /* bounded lock: a wedged LVGL task must never freeze the data layer —
-     * skip the UI update this second instead of waiting forever.
-     *
-     * While a transfer is in progress the full-screen update view owns
-     * the screen (spec-ota "Board UI", amended 2026-11-28): the lines
-     * still parse — they feed the staleness watchdog, and chunk lines
-     * refresh it too — but the live dashboard must not redraw behind
-     * the view. The new image's boot re-seeds the dashboard from the
-     * live stream; a reject ends the view and normal updates resume. */
+    /* While a transfer is active the full-screen update view owns the
+     * screen (spec-ota "Board UI"): lines still parse (staleness
+     * watchdog) but the dashboard must not redraw behind the view. */
     if (ota_receiver_progress(nullptr, nullptr)) return;
 
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) == ESP_OK) {
@@ -290,10 +262,8 @@ static void process_line(char *line)
 static void feed_byte(uint8_t c)
 {
     if (c == '\n') {
-        /* an oversized line has been incrementing line_len PAST the
-         * buffer while eating bytes; clamp before the NUL write so it
-         * stays in bounds (the truncated line is dropped by the length
-         * check below anyway — the parser never sees it) */
+        /* clamp an oversized line's counter before the NUL write (the
+         * truncated line is dropped below anyway) */
         if (line_len > LINE_BUF_LEN - 1) line_len = LINE_BUF_LEN - 1;
         if (line_len > 0 && line_buf[line_len - 1] == '\r') line_len--;
         line_buf[line_len] = '\0';
@@ -314,22 +284,14 @@ static void feed_byte(uint8_t c)
 
 /* ---------- link-state reporting (header NETWORK LOST pill) ---------- */
 
-/* Mirror link transitions to the UI, edge-triggered: one bounded-lock UI
- * call per transition, nothing per-second.
+/* Mirror link transitions to the UI, edge-triggered.
  *
- * Retry contract: link_reported is committed only AFTER the UI update
- * succeeds. If the 5 s lock times out the edge is not consumed, so the
- * next ~100 ms tick retries — a "lost" transition can never be dropped.
+ * Retry contract: link_reported is committed only after the UI update
+ * succeeds; a lock timeout leaves the edge unconsumed, retried next tick.
  *
- * WIFI_CONNECTING is reported as up only while boot_grace is set (the
- * first Wi-Fi handshake, i.e. at boot): a normal boot passes through it
- * in ~1 s before SOCK_TRYING, so the pill doesn't flash at boot.
- * boot_grace clears on the first handshake COMPLETING (entering
- * SOCK_TRYING) or the first handshake FAILING (the 10 s connect timeout
- * → WIFI_BACKOFF), either way reporting lost — later handshakes after a
- * mid-run drop are outages and alarm through the whole retry cycle.
- * Any other non-LINKED state (socket refused, stream dropped/stale, no
- * credentials) reports lost. */
+ * boot_grace covers only the first handshake at boot; later drop-re-
+ * connect cycles are real outages and alarm through the whole retry
+ * cycle. */
 static bool link_reported = true;
 
 static void report_link(bool up)
@@ -344,12 +306,9 @@ static void report_link(bool up)
     link_reported = up;
 }
 
-/* OTA update view: same edge-triggered, bounded-lock contract as
- * report_link. The desired state is probed fresh from the receiver
- * each tick (a RAM-flag compare when idle) so BOTH the transfer edges
- * and the percent changes flow through here — the ota line handler
- * above carries zero UI work, and a lock timeout re-drives the
- * transition on the next tick (the view can never lag an edge). */
+/* OTA update view: same edge-triggered, bounded-lock contract;
+ * state/percent probed fresh from the receiver each tick, lock timeout
+ * retried next tick (the view can never lag an edge). */
 static int ota_view_reported = DASH_OTA_VIEW_OFF;
 static uint8_t ota_view_pct_reported = 0;
 
@@ -357,7 +316,7 @@ static void report_ota_view(void)
 {
     uint32_t received = 0, size = 0;
     bool active = ota_receiver_progress(&received, &size);
-    const char* fw = nullptr;   /* the incoming release identity for the view title */
+    const char* fw = nullptr;
     if (active) ota_receiver_resume(&fw, nullptr);
     int want = active ? DASH_OTA_VIEW_ACTIVE : DASH_OTA_VIEW_OFF;
     uint8_t pct = 0;
@@ -366,7 +325,7 @@ static void report_ota_view(void)
     if (want == ota_view_reported && pct == ota_view_pct_reported) return;
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) != ESP_OK) {
         Serial.println("[push] ui lock TIMEOUT - ota view update retried next tick");
-        return;   /* edge NOT consumed — retry on the next tick */
+        return;
     }
     dashboard_ui_set_ota_view(want, pct, fw);
     esp_lv_adapter_unlock();
@@ -390,8 +349,7 @@ void push_client_init(void)
     esp_log_level_set("phy", ESP_LOG_NONE);
 
     WiFi.mode(WIFI_STA);               /* station only */
-    WiFi.setAutoReconnect(false);      /* driver-level retry starves the panel
-                                        * path; we schedule reconnects instead */
+    WiFi.setAutoReconnect(false);      /* we schedule reconnects ourselves */
     WiFi.setSleep(false);
 
     WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
@@ -413,13 +371,12 @@ void push_client_tick(void)
     case WIFI_CONNECTING:
         if (WiFi.status() == WL_CONNECTED) {
             wifi_fail_count = 0;
-            boot_grace = false;   /* first handshake completed — later ones alarm */
+            boot_grace = false;
             enter_state(SOCK_TRYING);
-            next_action_ms = millis();          /* first connect attempt now */
+            next_action_ms = millis();
         } else if (millis() - state_since_ms > WIFI_CONNECT_TIMEOUT_MS) {
             wifi_fail_count++;
-            boot_grace = false;   /* a FAILED handshake also ends the boot grace,
-                                   * so later handshakes alarm during backoff→retry */
+            boot_grace = false;
             uint32_t wait = backoff_delay();
             Serial.printf("[push] WiFi connect attempt %lu failed — retry in %lu s\n",
                           (unsigned long)wifi_fail_count, (unsigned long)(wait / 1000));
@@ -438,9 +395,9 @@ void push_client_tick(void)
         break;
 
     case SOCK_TRYING:
-        if (WiFi.status() != WL_CONNECTED) {    /* link dropped */
+        if (WiFi.status() != WL_CONNECTED) {
             sock.stop();
-            radio_up_and_connect();             /* CONNECTING's timeout applies backoff */
+            radio_up_and_connect();
             break;
         }
         if ((int32_t)(millis() - next_action_ms) >= 0) {
@@ -465,10 +422,7 @@ void push_client_tick(void)
             next_action_ms = millis() + SOCK_RETRY_MS;
             break;
         }
-        /* half-open detection: the contract guarantees a line every second,
-         * so silence means the server died without a FIN/RST (or the path
-         * dropped while WiFi stays associated) — connected() stays true and
-         * available() returns 0 forever otherwise. */
+        /* half-open detection: silence = dead server or dropped path */
         if (millis() - last_line_ms > STREAM_STALE_MS) {
             Serial.println("[push] stream stale (no line in 15 s) — reconnecting");
             sock.stop();
@@ -485,22 +439,16 @@ void push_client_tick(void)
         break;
     }
 
-    /* every exit path: reflect link health on the header pill (LINKED is
-     * up; the first boot handshake is tolerated; everything else alarms) */
+    /* reflect link health on the header pill */
     report_link(state == LINKED || (state == WIFI_CONNECTING && boot_grace));
 
-    /* OTA: pump the transfer-inactivity clock FIRST (a stall abort is
-     * terminal: the receiver goes idle this instant, and the view
-     * sampling right below drops the update view on this same pass —
-     * the incident's symptom was that view never leaving), reconcile
-     * the update view's state/percent (a no-op compare when idle), then
-     * pump the pending-verify self-validation — each a RAM-flag early-out
-     * on every idle tick; never any radio or UI work. */
+    /* OTA pumps: stall clock first (its abort drops the update view on
+     * this same pass), then the view, then the selfcheck — all RAM-flag
+     * early-outs when idle */
     ota_board_transfer_tick();
     report_ota_view();
     ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
 
-    /* a verified complete leaves the reboot flagged by the receiver's
-     * seam: run it now — after the done status line above has gone out */
+    /* reboot flag from the receiver's seam, after the done status went out */
     ota_board_reboot_pump();
 }

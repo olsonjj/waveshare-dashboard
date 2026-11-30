@@ -243,11 +243,7 @@ lv_indev_t *esp_lv_adapter_register_touch(const esp_lv_adapter_touch_config_t *c
     return s_ctx.indev;
 }
 
-/* Glitch-diagnosis: addresses of the two RGB panel framebuffers that the
- * panel DMA actually scans (what the screen shows), plus display size.
- * Only valid in RGB full-refresh mode (rgb_full_refresh) - in partial mode
- * buf1/buf2 are draw buffers, NOT panel framebuffers. Call under
- * esp_lv_adapter_lock() to avoid reading mid-flush. */
+/* Glitch-diagnosis (see esp_lv_adapter_arduino.h). */
 esp_err_t esp_lv_adapter_get_panel_framebuffers(void **fb1, void **fb2, int *w, int *h)
 {
     if (!s_ctx.rgb_full_refresh || !s_ctx.initialized ||
