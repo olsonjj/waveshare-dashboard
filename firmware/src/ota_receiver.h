@@ -63,7 +63,7 @@
  * from byte 0 — a multi-MB re-transfer is the honest cost of a gone
  * transfer, and short of keeping flash state (retired by design, RAM
  * only) there is no cheaper place to pay it. */
-#define OTA_TRANSFER_STALL_MS 3UL * 60UL * 1000UL
+#define OTA_TRANSFER_STALL_MS (3UL * 60UL * 1000UL)
 
 /* Staging sink seam (ticket 05, amended 2026-11-29 after owner
  * device validation): the incoming image is STAGED in memory during
