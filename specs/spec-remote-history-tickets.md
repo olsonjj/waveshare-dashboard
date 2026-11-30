@@ -69,22 +69,30 @@ against the same shape).
 
 **Blocked by:** 01 (Vercel app skeleton with Neon and history schema)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #26, review fix in 79996c7 (day-only
+dates surfaced in `GET /history`). Contract verified field-for-field
+against the Rust pin; `INGEST_TOKEN` env name fixed; live-on-deployed
+activation is the operator's `INGEST_TOKEN` env + redeploy (PR body's
+curl recipe).
 
-- [ ] `POST /ingest` accepts a batch of expanded bucket rows plus
+- [x] `POST /ingest` accepts a batch of expanded bucket rows plus
   day-level metadata; the whole batch upserts in a transaction keyed on
   `(date, bucket_idx)`; a repeated identical ingest changes nothing.
-- [ ] `POST /ingest` without a valid bearer token is rejected with a
+- [x] `POST /ingest` without a valid bearer token is rejected with a
   400/401-class response; the token comes from an env var.
-- [ ] `GET /history?from&to` returns expanded bucket rows and day
+  *(Timing-safe compare; token unset → 503 so ingest is never open.)*
+- [x] `GET /history?from&to` returns expanded bucket rows and day
   metadata as JSON for the inclusive range, bounded by a sane max span;
-  dates are mirrored verbatim, never re-derived.
-- [ ] The HTTP-boundary integration test boots the built app against a
+  dates are mirrored verbatim, never re-derived. *(Cap = 366 distinct
+  dates; single statement incl. day-only dates.)*
+- [x] The HTTP-boundary integration test boots the built app against a
   test database (Neon branch or a local disposable Postgres) and
   covers: roundtrip (ingest → history returns what was pushed),
   duplicate upsert, auth rejection, range filtering and cap.
+  *(Disposable Docker Postgres; production Neon never test-targeted.)*
 - [ ] Endpoints are live on the deployed instance (not only passing
-  locally).
+  locally). *(Pending: `INGEST_TOKEN` set in Vercel + redeploy —
+  see PR #26 'Operator steps at merge'.)*
 
 ## 03: Rust remote-pusher on the 60 s poll loop
 
@@ -136,18 +144,24 @@ remote.
 
 **Blocked by:** 03 (Rust remote-pusher on the 60 s poll loop)
 
-**Status:** ready-for-agent
+**Status:** done — merged as PR #25, review fix in 365e7cb (consistent
+loud parse-error posture). Byte-identical wire pin vs the pusher;
+`SELECT`-only store additions; runbook note for ticket 05: a
+persistently hung remote costs `--full` ~6 s/day serially
+(spec-inherent).
 
-- [ ] `resync --from YYYY-MM-DD` pushes every locally present day in
+- [x] `resync --from YYYY-MM-DD` pushes every locally present day in
   the inclusive range; days with no local row produce no writes.
-- [ ] `resync --full` walks the entire local history.
-- [ ] Resync uses the same JSON shape and upsert path as the pusher
-  (no parallel serialization logic).
-- [ ] Resync is safe to run while the steady-state pusher is active
+- [x] `resync --full` walks the entire local history.
+- [x] Resync uses the same JSON shape and upsert path as the pusher
+  (no parallel serialization logic). *(Shared
+  `prepare_full_day`/`push`; wire-equality test vs the pusher's first
+  push.)*
+- [x] Resync is safe to run while the steady-state pusher is active
   (concurrent same-key upserts cannot corrupt or duplicate).
-- [ ] Fake-remote tests cover: range walking, missing days produce no
+- [x] Fake-remote tests cover: range walking, missing days produce no
   writes, and resync output reports what was pushed/skipped.
-- [ ] The resync summary makes it usable as a discrepancy checker from
+- [x] The resync summary makes it usable as a discrepancy checker from
   the other direction (counts pushed per day, so a local-vs-`GET
   /history` diff is easy to interpret).
 
