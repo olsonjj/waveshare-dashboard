@@ -15,6 +15,16 @@ run:
     @sh -c '[ -f .env ] || echo "[just] no root .env — remote-history pusher will stay disabled (see justfile header)"'
     cd server && cargo run
 
+# Manual remote-history (re)sync from the same gitignored .env.
+#   just resync --full   → re-push every local day (idempotent upsert)
+#   just resync --from 2026-11-28 → re-push from that date on
+# Safe while `just run` is active: same-key upserts converge.
+resync *args:
+    @sh -c '[ -f .env ] || { echo "[just] no root .env — nothing to sync toward" >&2; exit 1; }'
+    cd server && REMOTE_URL="$(sed -n 's/^REMOTE_URL=//p' ../.env)" \
+        PUSH_TOKEN="$(sed -n 's/^PUSH_TOKEN=//p' ../.env)" \
+        ./target/debug/solar-push-server resync {{args}}
+
 # Compile-check + build the server (debug).
 build:
     cd server && cargo build
