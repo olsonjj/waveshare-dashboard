@@ -540,42 +540,43 @@ verified release cached (step 1's seed or step 6's real fetch), and the
 server's pacing at the current defaults: `chunk_size = 2048`,
 `ack_window = 4`.
 
-1. Start the watchers on the Mac (from the repo root):
+1. (Amended 2026-11-30, camera removed) Start the watcher on the Mac
+   (from the repo root):
 
    ```sh
-   nohup python3 firmware/tools/cam_watch.py > /tmp/cam_watch.log 2>&1 &
    nohup python3 firmware/tools/glitch_watch.py /dev/cu.usbmodem5B901265491 3600 > /tmp/glitch_watch.log 2>&1 &
    ```
 
-   `cam_watch.py` is the primary instrument: it photographs the physical
-   panel, detects ghost rows in the live image, and cross-triggers a
-   synchronous frame dump (`~/.glitchwatch/trig_queue`) when one fires.
-   `glitch_watch.py` gets the **long** snapshot interval (3600 s — its
-   second CLI argument) so its periodic `SNAPSHOT` never lands inside
-   the transfer window. It still records the timestamped serial log (the
-   board's `[ota]` lines) and serves the cross-triggered dumps — see
-   `docs/GHOSTING_INVESTIGATION.md` §5 for the quick reference (data
-   dir, port, aiming the camera).
+   The **camera is gone** (physically removed; cam_watch.py retired
+   with it — its last stand-down was 2026-11-18, and the 2026-11-30
+   session confirmed the unit is no longer deployed). The instrument
+   stack is now:
 
-   The freeze caveat, stated honestly: the dump commands are stripped
-   from the current build (`main.cpp`; see docs/NOTES.md), so on it the
-   board silently ignores `SNAPSHOT`/`LVSNAP` and nothing ever freezes
-   — `glitch_watch.py` is then purely the serial logger. On a
-   diagnostic build with the dumps restored, note `glitch_watch.py`'s
-   hard-coded **300 s** `LVSNAP` cadence (the snapshot interval does
-   not cover it): a dump landing mid-transfer briefly freezes the panel
-   and is expected, not evidence — annotate and exclude any mid-transfer
-   `SNAP LV…` window in its event log when judging the run (and restart
-   the watcher just before power-cycling to reset its 300 s clock, so
-   the first LVSNAP fires before the transfer starts).
+   - **Owner real-time eyeball during the transfer** — the primary
+     check the camera had automated; the owner stays at the panel for
+     the transfer window and the eye report is part of the run record.
+   - **`glitch_watch.py` as the timestamped serial logger** — the dump
+     commands are stripped from the build (workload-minimal strip;
+     restoring diagnostic code paths into the very firmware whose
+     radio-quietness is being certified would defeat the strip's
+     rationale), so the board ignores `SNAPSHOT`/`LVSNAP`; the
+     **3600 s** interval keeps any future dump outside the transfer
+     window by construction and the freeze caveat below is therefore
+     moot on this build.
+   - **Context corroboration, recorded honestly:** the artifact class
+     the camera existed to catch was identified as the esp_lcd 19070
+     bounce-buffer driver bug and is FIXED in the prebuilt stack
+     (`patches/esp_lcd_19070.patch`, commit c5e7382, ghost saga closed
+     NOTES 2026-11-21) — the residual risk the eyeball carries is
+     genuinely small, and the auto-mode sign-off remains the owner's.
 
 2. Power-cycle the board; note the wall-clock time. The transfer starts
    on its hello.
 
 3. **Record during the transfer:**
-   - cam_watch output: any `CAM ghost? rows=…` line inside the transfer
-     window (there should be none), plus its event log and the
-     `~/.glitchwatch/cam/` burst PNGs if one fires;
+   - the owner's eyeball report (band/rows/torn content during the
+     transfer window — there should be none; also that the update view
+     renders cleanly: title/percent rising);
    - glitch_watch's serial.log: the board's `[ota] offer accepted` →
      `[ota] image verified — requesting reboot` sequence;
    - the server console: `offering …` → `board accepted the update
@@ -599,11 +600,11 @@ server's pacing at the current defaults: `chunk_size = 2048`,
    | any artifact during the TRANSFER phase | `ack_window = 2` | halves the contiguous in-flight radio burst |
    | still any | `ack_window = 1` | stop-and-wait: the radio goes idle between single chunks — maximally conservative |
    | still any at 1 | also `chunk_size = 1024` | halves the bytes per burst (any value ≤ `OTA_CHUNK_BINARY_MAX`, 2048, works) |
-   | still any at 1/1024 | stop — do not enable auto mode; correlate cam trigger times with the serial log's OTA phase | radio-only artifacts at maximally conservative pacing — a finding (the erase stalls are already excluded by staging), not a tuning failure |
+   | still any at 1/1024 | stop — do not enable auto mode; correlate the eyeball observation's wall-clock with the serial log's OTA phase | radio-only artifacts at maximally conservative pacing — a finding (the erase stalls are already excluded by staging), not a tuning failure |
 
-   Artifacts during the dark install minute itself (e.g. a camera
-   trigger while the backlight is off) are not evidence of anything —
-   the panel is deliberately unlit; annotate and exclude that window.
+   Events during the dark install minute itself (e.g. a perceived
+   flicker while the backlight is off) are not evidence of anything —
+   the panel is deliberately unlit; the eyeball window excludes it.
 
 6. **Sign-off:** the accepted pacing is what the `[ota]` config records
    (`chunk_size`/`ack_window`), and auto mode is switched on only on
