@@ -1,0 +1,31 @@
+/* dashboard.css — the board's Solar-tab look (firmware/src/ui_tokens.h),
+ * ported 1:1 into Tailwind v4 theme tokens so the web page and the LCD
+ * share one palette. */
+@import 'tailwindcss';
+
+@theme {
+  /* surfaces */
+  --color-dash-bg: #070b10;
+  --color-dash-panel: #0d1319;
+  --color-dash-panel-deep: #0a0f15;
+  --color-dash-border: #2c3a4c;
+  --color-dash-grid: #1b2531;
+  /* text */
+  --color-dash-text: #f2f6fc;
+  --color-dash-dim: #94a3b8;
+  --color-dash-faint: #5c6b7f;
+  /* accents */
+  --color-dash-amber: #f5a623;
+  --color-dash-amber-tint: #271c08;
+  --color-dash-green: #34d399;
+  --color-dash-green-tint: #0f2a20;
+  --color-dash-yellow: #facc15;
+  --color-dash-cyan: #38bdf8;
+  --color-dash-danger: #f87171;
+}
+
+/* SSR renders before hydration and before the first fetch: keep the
+ * device-black page background instead of a white flash. */
+body {
+  background: var(--color-dash-bg);
+}
