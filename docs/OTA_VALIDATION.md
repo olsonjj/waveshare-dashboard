@@ -612,6 +612,22 @@ server's pacing at the current defaults: `chunk_size = 2048`,
    and a clean live stream. Keep the watcher logs and event files from
    that run as the evidence record.
 
+**Evidence — run 2026-11-30, GATE MET, production pacing accepted
+(`chunk_size = 2048`, `ack_window = 2`):** the real CI-built release
+`v1.3.0-g5c0d5a3` was transferred at that pacing on the live board.
+Owner's eyeball during the transfer window (09:45:24–09:46:46, wall
+clock): zero visual artifacts — no ghost bands, no torn rows, no wrong
+rendering; the update view rendered cleanly. Serial record
+(`~/.glitchwatch/serial.log`, 3,073 heartbeats logged): `[hb]` line
+gaps up to ~38 s during the transfer are the documented loop-task
+stretch under chunk load (NOTES 2026-11-21) — the link never dropped
+(no `stream lost` between offer and commit), the WDT stayed fed (no
+panic; ticket-07's watchdog was live for the whole run), and the
+transfer completed at 82 s. Server console: `offering …` → `board
+accepted the update offer` → `install phase: pausing 1 s screen pushes`
+→ `board reports the update done`. Decision table row 1 applies:
+zero artifacts at the accepted pacing — no downward move needed.
+
 ## Step 8 — the full-chain hands-off demo (tag → release → cache → board)
 
 The spec's endgame: after the tag push, no operator action anywhere.
@@ -674,6 +690,21 @@ Notes:
 - The server fetches at startup, cache-first: a newly pushed tag is
   picked up by a server restart. Each connected board is checked
   against the release on its next hello.
+
+**Evidence — real run 2026-11-30, PASSED end-to-end:** tag `v1.3.0`
+pushed (CI green, run 46465881291, 2m49s; release asset digest
+cross-checked against a downloaded re-hash before the server ever saw
+it). Dress rehearsal (`log-only`): server startup showed
+`fetched + cached` (proving the GitHub path — no hand-seed), then
+`update available … (log-only mode: not offered)` on the board's
+relink; board serial stayed OTA-silent. Real run (`mode = "auto"` after
+step 7's gate): offer → **82 s transfer** → dark commit (5 s) →
+reboot → CI image boots with the `[wdt] armed` banner
+(`[fw] v1.3.0-g5c0d5a3`) → pending-verify boot 1 → `image
+self-validated — pending marker cleared` exactly **60 s** after link →
+server: `board is current on v1.3.0-g5c0d5a3`, no re-offer. The only
+operator actions were the config edits and server restarts; the board
+did the rest itself.
 - The cache accumulates one `<tag>.bin` + `<tag>.json` pair per tag;
   old tags can be deleted by hand from `server/data/ota/`.
 - A red Actions run is not a safe-by-construction state: a failed
