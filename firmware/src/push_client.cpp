@@ -489,10 +489,14 @@ void push_client_tick(void)
      * up; the first boot handshake is tolerated; everything else alarms) */
     report_link(state == LINKED || (state == WIFI_CONNECTING && boot_grace));
 
-    /* OTA: reconcile the update view's state/percent (a no-op compare
-     * when idle), then pump the pending-verify self-validation — a RAM-
-     * flag early-out on every boot that did not arrive via OTA, and a
-     * couple of compares otherwise; never any radio or UI work. */
+    /* OTA: pump the transfer-inactivity clock FIRST (a stall abort is
+     * terminal: the receiver goes idle this instant, and the view
+     * sampling right below drops the update view on this same pass —
+     * the incident's symptom was that view never leaving), reconcile
+     * the update view's state/percent (a no-op compare when idle), then
+     * pump the pending-verify self-validation — each a RAM-flag early-out
+     * on every idle tick; never any radio or UI work. */
+    ota_board_transfer_tick();
     report_ota_view();
     ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
 

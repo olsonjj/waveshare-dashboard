@@ -619,7 +619,216 @@ void test_reinit_mid_transfer_frees_staged_buffer(void)
     TEST_ASSERT_EQUAL_INT(1, r.requests);
 }
 
-/* 18. Outcome details: every reject has non-empty peer-visible wording
+/* 18. Transfer-inactivity pump (ticket 06): idle board — a no-op that
+ *     never reports an abort, whatever the stamps. */
+void test_stall_pump_idle_is_noop(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(0));
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(1000));
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(0xFFFFFFFF));   /* wrap-domain */
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);   /* nothing was ever freed */
+}
+
+/* 19. The stall boundary: the pump stamps the clock on its first tick
+ *     after the offer, and a quiet transfer under the window is alive.
+ *     This is also the stalled-but-reconnecting case — the transfer
+ *     must NOT be aborted while the timeout is not exhausted, and it
+ *     completes normally afterwards. */
+void test_stall_under_timeout_transfer_alive_and_completes(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "0123456789";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+
+    /* first tick stamps the clock at t = 1000 */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(1000));
+    /* still under the window, however many ticks later: not aborted */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(999 + OTA_TRANSFER_STALL_MS - 1));
+    TEST_ASSERT_TRUE(ota_receiver_resume(nullptr, nullptr));   /* still staged */
+    TEST_ASSERT_TRUE(ota_receiver_progress(nullptr, nullptr)); /* view still up */
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);
+
+    /* and the transfer still completes normally: chunks flowed again */
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_chunk(0, b64((const uint8_t*)image, 5).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_chunk(5, b64((const uint8_t*)image + 5, 5).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);   /* the good end, never aborted */
+}
+
+/* 20. The stall boundary, other side: quiet >= the window aborts —
+ *     exactly AT the boundary (that is the decision “age >= timeout”),
+ *     and it is terminal: sink freed, resume + progress + view dropped,
+ *     late chunks rejected with no transfer. */
+void test_stall_at_timeout_aborts_terminal(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "0123456789";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    ota_receiver_transfer_tick(5000);   /* stamp t = 5000 */
+
+    TEST_ASSERT_TRUE(ota_receiver_transfer_tick(5000 + OTA_TRANSFER_STALL_MS));
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);          /* the PSRAM staging freed */
+    const char* fw = nullptr;
+    uint32_t off = 0;
+    TEST_ASSERT_FALSE(ota_receiver_resume(&fw, &off));   /* hello: no ota_resume */
+    TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr)); /* view drops */
+
+    /* terminal: the same tick of silence changed nothing else, late
+     * chunks are plain no-transfer rejects, and the pump stays idle */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(5000 + OTA_TRANSFER_STALL_MS + 1));
+    uint32_t ack = 0;
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER,
+        ota_receiver_chunk(5, b64((const uint8_t*)image + 5, 5).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_NO_TRANSFER, ota_receiver_complete());
+}
+
+/* 21. A quiet gap UNDER the window followed by a resumed chunk is the
+ *     stalled-but-reconnecting case: the chunk re-arms the clock no
+ *     matter how long the silence that preceded it was, because the
+ *     clock is stamped at pump granularity from the chunk onward. */
+void test_chunk_resumes_after_quiet_gap_not_aborted(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "0123456789";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    ota_receiver_transfer_tick(1000);   /* stamp t = 1000 */
+
+    /* one chunk inside the window, a long reconnect ladder later */
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_chunk(0, b64((const uint8_t*)image, 5).c_str(), &ack));
+    /* the pump re-stamps on its next run — at 1000 + STALL - 1, an age
+     * that would have aborted WITHOUT the chunk landing in between */
+    uint32_t t_next = 1000 + OTA_TRANSFER_STALL_MS - 1;
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(t_next));   /* re-stamped */
+
+    /* quiet AGAIN from the new stamp: still alive at the last ms, dead at the boundary */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(t_next + OTA_TRANSFER_STALL_MS - 1));
+    TEST_ASSERT_TRUE(ota_receiver_progress(nullptr, nullptr));
+    ota_receiver_transfer_tick(t_next + OTA_TRANSFER_STALL_MS - 1);   /* re-stamp */
+
+    /* the resumed transfer finishes through the reconnect */
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_chunk(5, b64((const uint8_t*)image + 5, 5).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(0, s.abort_calls);   /* the reconnect ladder never aborted it */
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_INT(1, r.requests);
+}
+
+/* 22. A chunk REJECT is not progress: a malformed (or mis-offset) chunk
+ *     must not re-arm the stall clock — a peer stuck sending garbage
+ *     while the transfer never advances is still a stalled transfer.
+ *     The pump keeps the old stamp and the boundary still fires. */
+void test_rejected_chunk_does_not_rearm_stall_clock(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    const char* image = "ABCDEF";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of("ABC").c_str(), &ack));
+    ota_receiver_transfer_tick(1000);   /* stamp t = 1000 */
+
+    /* quiet from there — a malformed chunk arrives at the boundary and
+     * is rejected (transfer intact, as always), but it must NOT buy the
+     * transfer a fresh window */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(1000 + OTA_TRANSFER_STALL_MS - 1));
+    TEST_ASSERT_EQUAL_INT(OTA_REJECT_MALFORMED_CHUNK,
+        ota_receiver_chunk(3, "not!base64", &ack));
+    TEST_ASSERT_TRUE(ota_receiver_transfer_tick(1000 + OTA_TRANSFER_STALL_MS));
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);   /* the stalled transfer still ends */
+    TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr));
+}
+
+/* 23. A fresh offer AFTER a stall abort starts clean — the re-offer
+ *     path the incident recovery relies on: full transfer from byte 0,
+ *     new clock, normal completion. (The RAM-only design's honest cost:
+ *     the aborted partial is re-sent, not resumed.) */
+void test_offer_after_stall_abort_starts_fresh(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", 6, sha_hex_of(payload_of("ABCDEF")).c_str()));
+    uint32_t ack;
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of("ABC").c_str(), &ack));
+    ota_receiver_transfer_tick(2000);   /* stamp */
+    TEST_ASSERT_TRUE(ota_receiver_transfer_tick(2000 + OTA_TRANSFER_STALL_MS));
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);
+
+    /* the re-offer: accepted, a fresh transfer from byte 0 that completes */
+    const char* image = "ABCDEF";
+    std::vector<uint8_t> p = payload_of(image);
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", p.size(), sha_hex_of(p).c_str()));
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_chunk(0, b64_of(image).c_str(), &ack));
+    TEST_ASSERT_EQUAL_INT(6, ack);   /* from byte 0, not the aborted offset */
+    TEST_ASSERT_EQUAL_INT(OTA_OK, ota_receiver_complete());
+    TEST_ASSERT_EQUAL_INT(1, s.commit_calls);
+    TEST_ASSERT_EQUAL_INT(1, r.requests);
+}
+
+/* 24. The stall clock is wrap-safe (the module's one shared unsigned-
+ *     subtraction idiom): a stamp near the millis() rollover with the
+ *     next ticks across it must neither abort early nor live forever. */
+void test_stall_clock_survives_millis_wrap(void)
+{
+    FakeSink s;
+    FakeSha256 h;
+    FakeReboot r;
+    ota_receiver_init(&s, &h, &r, test_log);
+
+    TEST_ASSERT_EQUAL_INT(OTA_OK,
+        ota_receiver_offer("v1.0.0-g0000000", 6, sha_hex_of(payload_of("ABCDEF")).c_str()));
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(0xFFFFFF00u));   /* stamp near wrap */
+
+    /* just across the rollover: tiny unsigned age — alive; the window's
+     * boundary itself also wraps (0xFFFFFF00 + STALL == 179744) and
+     * fires exactly there, not a tick earlier */
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(1500u));
+    TEST_ASSERT_FALSE(ota_receiver_transfer_tick(0xFFFFFF00u + OTA_TRANSFER_STALL_MS - 1));
+    TEST_ASSERT_TRUE(ota_receiver_transfer_tick(0xFFFFFF00u + OTA_TRANSFER_STALL_MS));
+    TEST_ASSERT_TRUE(s.abort_calls >= 1);
+    TEST_ASSERT_FALSE(ota_receiver_progress(nullptr, nullptr));
+}
+
+/* 25. Outcome details: every reject has non-empty peer-visible wording
  *     (the ota_status "detail" field must never be a bare enum). */
 void test_outcome_details_are_words(void)
 {
@@ -658,6 +867,13 @@ int main(void)
     RUN_TEST(test_store_error_aborts_transfer);
     RUN_TEST(test_commit_failure_rejects_no_reboot);
     RUN_TEST(test_reinit_mid_transfer_frees_staged_buffer);
+    RUN_TEST(test_stall_pump_idle_is_noop);
+    RUN_TEST(test_stall_under_timeout_transfer_alive_and_completes);
+    RUN_TEST(test_stall_at_timeout_aborts_terminal);
+    RUN_TEST(test_chunk_resumes_after_quiet_gap_not_aborted);
+    RUN_TEST(test_rejected_chunk_does_not_rearm_stall_clock);
+    RUN_TEST(test_offer_after_stall_abort_starts_fresh);
+    RUN_TEST(test_stall_clock_survives_millis_wrap);
     RUN_TEST(test_outcome_details_are_words);
     return UNITY_END();
 }

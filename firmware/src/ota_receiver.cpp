@@ -44,6 +44,26 @@ static void ota_log(const char* line)
     if (g_log != nullptr) g_log(line);
 }
 
+/* ---------- transfer-inactivity clock (ticket 06) ----------
+ *
+ * The last-chunk stamp is NOT moved by the chunk handler: chunks arrive
+ * off the socket with no clock of their own, and the decision's
+ * granularity is the wiring layer's pump tick (~100 ms on the board),
+ * entirely plenty for a decision measured in minutes. One pump tick of
+ * lag after a stored chunk is the whole error. */
+
+/* A successfully stored chunk (or an accepted offer) arrived since the
+ * last pump tick — progress by definition, whatever its age. */
+static bool g_progress_since_tick = false;
+
+/* The last stamp, in the CALLER'S millis() domain (the pump's input;
+ * this module reads no clock of its own). 0 = awaiting the first stamp:
+ * the pump stamps on its first tick after accept — millis() == 0 cannot
+ * occur at a real tick on the board (setup is long over). Every age
+ * comparison is the wrap-safe unsigned subtraction the module's callers
+ * already use. */
+static uint32_t g_last_progress_ms = 0;
+
 /* ---------- base64 ---------- */
 
 static int b64_val(char c)
@@ -160,6 +180,7 @@ static void reject_and_abort(void)
     g_sink->abort();
     g_active = false;
     g_received = 0;
+    g_progress_since_tick = false;
 }
 
 /* ---------- public API ---------- */
@@ -181,6 +202,8 @@ void ota_receiver_init(OtaStagingSink* sink, OtaSha256* sha,
     g_log = log;
     g_active = false;   /* a re-init must not strand a half-written state */
     g_received = 0;
+    g_progress_since_tick = false;
+    g_last_progress_ms = 0;
 }
 
 bool ota_receiver_resume(const char** fw, uint32_t* offset)
@@ -242,6 +265,7 @@ OtaOutcome ota_receiver_offer(const char* fw, uint32_t size,
     g_received = 0;
     g_active = true;
     g_sha->reset();
+    g_progress_since_tick = true;   /* accept IS progress: the stall clock runs from here */
     ota_log("[ota] offer accepted");
     return OTA_OK;
 }
@@ -288,8 +312,33 @@ OtaOutcome ota_receiver_chunk(uint32_t wire_offset, const char* b64,
 
     g_sha->update(g_chunk, decoded);
     g_received += (uint32_t)decoded;
+    g_progress_since_tick = true;   /* real progress: the stall clock re-arms */
     if (ack_offset != nullptr) *ack_offset = g_received;
     return OTA_OK;
+}
+
+bool ota_receiver_transfer_tick(uint32_t now_ms)
+{
+    /* A stored chunk (or accepted offer) since the last tick: that is
+     * the progress proof, whatever its absolute age — re-stamp and hold.
+     * Covers the stalled-but-reconnecting case: chunks that flow again
+     * after any reconnect ladder, however long THAT was, keep the
+     * transfer alive; only chunk-silence across the whole window does. */
+    if (g_progress_since_tick) {
+        g_progress_since_tick = false;
+        g_last_progress_ms = now_ms;
+        return false;
+    }
+    if (!g_active) return false;
+    if (now_ms - g_last_progress_ms < OTA_TRANSFER_STALL_MS) return false;
+
+    /* Boundary: a transfer silent >= OTA_TRANSFER_STALL_MS is dead — a
+     * gone server (or a server that will never resume it). No log here:
+     * the wiring layer owns the user-facing line (log + the dashboard
+     * restore its view sampling performs the same tick); this side's job
+     * is only the terminal cleanup the sink's PSRAM needs. */
+    reject_and_abort();
+    return true;
 }
 
 OtaOutcome ota_receiver_complete(void)
@@ -333,6 +382,7 @@ OtaOutcome ota_receiver_complete(void)
      * resume a transfer whose image is already committed. */
     g_active = false;
     g_received = 0;
+    g_progress_since_tick = false;
     ota_log("[ota] image verified — requesting reboot");
     g_reboot->request();
     return OTA_OK;

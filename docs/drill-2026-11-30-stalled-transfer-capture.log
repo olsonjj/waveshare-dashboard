@@ -1,0 +1,102 @@
+[push] connecting to push server...
+[hb] alive t=15349 ms
+[hb] alive t=21756 ms
+[push] connecting to push server...
+[hb] alive t=28051 ms
+[push] connecting to push server...
+[hb] alive t=34253 ms
+[hb] alive t=40653 ms
+[push] connecting to push server...
+[hb] alive t=46857 ms
+[hb] alive t=53053 ms
+[push] connecting to push server...
+[push] linked â€” reading 1 s push stream
+[ota] offer accepted
+[push] stream lost â€” retrying
+[hb] alive t=91910 ms
+[push] connecting to push server...
+[hb] alive t=99011 ms
+[push] connecting to push server...
+[hb] alive t=106132 ms
+[hb] alive t=113211 ms
+[push] connecting to push server...
+[hb] alive t=120313 ms
+[push] connecting to push server...
+[hb] alive t=127717 ms
+[hb] alive t=134820 ms
+[push] connecting to push server...
+[hb] alive t=141917 ms
+[push] connecting to push server...
+[hb] alive t=149018 ms
+[hb] alive t=156126 ms
+[push] connecting to push server...
+[hb] alive t=163214 ms
+[push] connecting to push server...
+[hb] alive t=170320 ms
+[push] connecting to push server...
+[hb] alive t=177717 ms
+[hb] alive t=184827 ms
+[push] connecting to push server...
+[hb] alive t=191921 ms
+[push] connecting to push server...
+[hb] alive t=199017 ms
+[hb] alive t=206124 ms
+[push] connecting to push server...
+[hb] alive t=213215 ms
+[push] connecting to push server...
+[hb] alive t=220320 ms
+[push] connecting to push server...
+[hb] alive t=227743 ms
+[hb] alive t=234825 ms
+[push] connecting to push server...
+[hb] alive t=241924 ms
+[push] connecting to push server...
+[hb] alive t=249024 ms
+[hb] alive t=256141 ms
+[push] connecting to push server...
+[hb] alive t=263323 ms
+[ota] transfer stalled â€” aborted, dashboard restored
+[push] connecting to push server...
+[hb] alive t=270073 ms
+[hb] alive t=276269 ms
+[push] connecting to push server...
+[hb] alive t=282667 ms
+[push] connecting to push server...
+[push] linked â€” reading 1 s push stream
+[ota] offer accepted
+[hb] alive t=291012 ms
+[ota] install: committing 1952720 B to flash (panel dark; ~1 min)
+[ota] install armed as pending-verify (label marker) â€” the next boot must self-validate or it rolls back
+[ota] image verified â€” requesting reboot
+[ota] verified â€” reboot pending (status first, then restart)
+[ota] rebooting into the new image
+€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€solar dashboard start
+[fw] v1.2.8-g35081ea
+[s1] board created
+[I][Panel][esp_panel_board.cpp:0066](init): Initializing board (Waveshare:ESP32-S3-Touch-LCD-7)
+[I][Panel][esp_panel_board.cpp:0235](init): Board initialize success
+[s2] board init done
+[I][Panel][esp_panel_board.cpp:0253](begin): Beginning board (Waveshare:ESP32-S3-Touch-LCD-7)
+[I][Expander][esp_io_expander_ch422g.c:0075](esp_io_expander_new_i2c_ch422g): version: 0.1.0
+[I][Panel][esp_lcd_touch_gt911.c:0067](esp_lcd_touch_new_i2c_gt911): version: 1.1.1
+[W][Panel][esp_lcd_touch_gt911.c:0144](esp_lcd_touch_new_i2c_gt911): Unable to initialize the I2C address
+[I][Panel][esp_lcd_touch_gt911.c:0401](touch_gt911_read_cfg): TouchPad_ID:0x39,0x31,0x31
+[I][Panel][esp_lcd_touch_gt911.c:0402](touch_gt911_read_cfg): TouchPad_Config_Version:88
+[I][Panel][esp_panel_board.cpp:0463](begin): Board begin success
+[s3] board begin done (LCD+bus configured)
+[s4] adapter started
+[ota] pending-verify boot 1 of 2 â€” validates after link + sustained stream, or rolls back
+[ota] booted in pending-verify (label marker) â€” will mark valid after link + sustained clean stream
+[push] connecting to "YapioHome", push server 192.168.182.147:8421...
+[push] WiFi connected, IP: 192.168.182.112
+solar dashboard ready
+[push] connecting to push server...
+[push] linked â€” reading 1 s push stream
+[hb] alive t=11043 ms
+[hb] alive t=20137 ms
+[hb] alive t=28438 ms
+[hb] alive t=37943 ms
+[hb] alive t=46238 ms
+[hb] alive t=55245 ms
+[ota] image self-validated â€” pending marker cleared (committing the update)
+[hb] alive t=64152 ms

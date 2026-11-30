@@ -194,6 +194,33 @@ hello line on the socket it already holds.
 - **Reject handling:** a board's `rejected` status (e.g. hash mismatch, slot
   error) puts the version on a server-side backoff list so the same image
   isn't immediately re-offered.
+- **Transfer-inactivity abort (added 2026-11-30, ticket 06):** a staged
+  transfer that goes `OTA_TRANSFER_STALL_MS` (3 minutes) without a
+  successfully stored chunk is aborted by the receiver — the PSRAM staging
+  freed, the RAM resume state dropped, and the update view falls back to the
+  live dashboard on the same pump tick (the incident it answers: a server
+  kill mid-transfer left the view frozen at 2% indefinitely — the 1 s screen
+  stream kept every other watchdog fed (they prove link liveness, not
+  transfer progress), so only a power-cycle recovered it; the same-day
+  server-restart incident behaved identically). The decision is pure — last-
+  chunk age in, abort out — living where the transfer state lives, stamped at
+  the push tick's granularity and pumped from `push_client_tick` exactly like
+  the selfcheck pump; the wiring layer logs `transfer stalled — aborted,
+  dashboard restored` off the pump's return value. Three minutes absorbs the
+  full reconnect ladder (the 15 s staleness watchdog + 10 s socket retries +
+  10 s connect timeout, plus the 15/45/120 s early Wi-Fi backoff steps — a
+  mid-transfer Wi-Fi blip reconnected in any of those keeps its transfer) and
+  any slow ack window; beyond it the peer is gone, not reconnecting, and a
+  staged partial for a release no server will serve again only pins ~2 MB of
+  PSRAM and the screen. A chunk REJECT is not progress: only a successfully
+  stored chunk (or a fresh offer) re-arms the clock, so a peer stuck sending
+  garbage still stalls out. After an abort the next hello carries no
+  `ota_resume` (RAM-only resume, by design) — the server's re-offer starts
+  fresh from byte 0; meanwhile the board rejects the dead transfer's
+  remaining chunks with `no transfer in progress`, which ends that transfer
+  server-side and arms the session backoff, so the re-offer arrives after
+  backoff. No server-side companion is required (the server already declines
+  a different-release resume correctly).
 - **Reboot is device-initiated only**, after full verification; the server
   never issues a reboot command.
 - **Gating config:** a new OTA section in the server config — enabled, auto
@@ -250,7 +277,12 @@ module internals, no test touches hardware.
    previous one (the whole fallback in one decision); broken-CRC and
    erased entries are rejected; the seq wraparound selects the newer
    entry; counter set/decode round-trips. The give-up window is a
-   pure decision in `ota_selfcheck`. The board glue around these
+   pure decision in `ota_selfcheck`, and so is ticket 06's
+   transfer-inactivity abort in `ota_receiver` (idle pump is a no-op;
+   the boundary aborts exactly at `OTA_TRANSFER_STALL_MS`, terminal
+   cleanup, a stored chunk re-arms the clock across any reconnect
+   ladder, a rejected chunk does not, a post-abort re-offer starts
+   fresh, and the clock survives millis() wraparound). The board glue around these
    (esp_partition read/erase/write, the IDF mark-valid/invalid calls)
    stays thin and is covered by docs/OTA_VALIDATION.md's runbook.
    The integration suite additionally pins the server's install-phase

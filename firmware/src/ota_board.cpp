@@ -591,6 +591,19 @@ void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
     }
 }
 
+void ota_board_transfer_tick(void)
+{
+    /* The pure receiver decides on millis(); the adapter's whole job is
+     * the one user-facing log the incident deserves (ticket 06). The
+     * "dashboard restored" half is performed by the same tick's view
+     * sampling (report_ota_view): the receiver just went idle, so the
+     * update view drops to the live dashboard on this pass — before
+     * this fix a stalled transfer froze that view until a power-cycle. */
+    if (ota_receiver_transfer_tick(millis())) {
+        Serial.println("[ota] transfer stalled — aborted, dashboard restored");
+    }
+}
+
 void ota_board_reboot_pump(void)
 {
     if (!s_reboot_pending) return;

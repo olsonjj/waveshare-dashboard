@@ -182,6 +182,54 @@ re-fetches — or logs the fetch failure and serves **no** OTA.
 A full 2 MB-ish image at 2048-byte chunks × window 4 takes a few
 minutes; the duration itself is the conservative pacing, not a defect.
 
+## The stranded-transfer drill (server killed mid-transfer, ticket 06)
+
+Purpose: prove a transfer whose server VANISHES cannot hold the screen
+forever. The owner hit this twice on 2026-11-29: a server restart
+(tag swap) and a plain server kill, both mid-transfer — the board sat
+on a frozen "Updating Firmware: …" view at 2% indefinitely and only a
+manual power-cycle recovered it (the 1 s screen stream kept the
+staleness watchdog fed — link liveness is not transfer progress; before
+this drill's fix NOTHING watched the transfer itself).
+
+1. Run step 2 up to the point where the update view is up and the
+   percent is a few points in (a real seeded tag, `mode` as in step 2).
+2. **Kill the server mid-transfer** (Ctrl-C in the server's pane — the
+   owner's exact incident; do NOT let it exit cleanly at a chunk
+   boundary for this drill, a kill is the point).
+3. **Expected, pre-fix behavior (for contrast — this is the bug):** the
+   view freezes at the last percent forever. The board's console goes
+   quiet; the staleness watchdog stays fed or reconnects into the void,
+   but nothing ever ends the transfer. Recovery took a power-cycle.
+4. **Expected with the fix, within `OTA_TRANSFER_STALL_MS` (3 min) of
+   the last stored chunk** the board logs
+
+   `[ota] transfer stalled — aborted, dashboard restored`
+
+   and the update view is GONE the same pump tick — back to the live
+   dashboard (the stalled incident's exact symptom was that the view
+   lingered). The board now behaves like any idle board: the transfer's
+   RAM state is gone (PSRAM staging freed), the next hello carries no
+   `ota_resume`. With the server still down the dashboard just sits on
+   its last data, rendering normally.
+5. Restart the server. When the reconnect ladder lands (~seconds per
+   the 10 s socket retries), the server re-offers the same release and
+   the transfer runs AGAIN from byte 0 (the RAM-only resume design's
+   honest cost — an aborted partial is re-sent, not resumed) and
+   completes normally per step 2. (The restart matters twice over: it
+   brings the server back AND clears its session backoff — the board's
+   `no transfer in progress` rejects to the dead transfer put the
+   release on the server's 1-hour session backoff otherwise.)
+
+**Variant worth one run (the reconnect case, which must NOT trigger the
+abort):** instead of killing the server, RESTART it mid-transfer (same
+release in the cache; a restart takes seconds, far inside the 3 min
+window). Expected: the board's staleness watchdog reconnects within its
+own 15 s, the hello still carries `ota_resume` at the received offset,
+the server continues from that offset, ONE transfer completes — no
+"transfer stalled" line, no restart-from-zero. The 3 min window exists
+precisely so this ladder never fires it.
+
 ## Step 3 — the broken-image rollback drill
 
 Purpose: prove a bad image cannot brick the board (the app-level
