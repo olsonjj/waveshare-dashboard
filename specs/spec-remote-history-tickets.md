@@ -90,9 +90,11 @@ curl recipe).
   covers: roundtrip (ingest → history returns what was pushed),
   duplicate upsert, auth rejection, range filtering and cap.
   *(Disposable Docker Postgres; production Neon never test-targeted.)*
-- [ ] Endpoints are live on the deployed instance (not only passing
-  locally). *(Pending: `INGEST_TOKEN` set in Vercel + redeploy —
-  see PR #26 'Operator steps at merge'.)*
+- [x] Endpoints are live on the deployed instance (not only passing
+  locally). *(Verified live on `web-sepia-ten-22.vercel.app` 2026-11-30:
+  401 without/wrong token → 200 ingest → exact roundtrip read (sentinels
+  + NULLs verbatim) → duplicate ingest no-doubling → test rows deleted
+  from production Neon.)*
 
 ## 03: Rust remote-pusher on the 60 s poll loop
 
