@@ -173,7 +173,7 @@ hello line on the socket it already holds.
 - **Self-validation policy:** the new image marks itself valid only after the
   push socket is linked **and** a sustained clean stream has been received
   (on the order of a minute). Failure paths, both app-driven (ticket 08
-  policy,.ticket-09 invalidation mechanics):
+  policy, ticket-09 invalidation mechanics):
   - **Never validating (linked-but-broken, or can't link):** after a bounded
     give-up window (~10 minutes, `OTA_SELFCHECK_GIVEUP_MS` — generous over
     the healthy path's boot + Wi-Fi + 60 s window, absorbing reconnect

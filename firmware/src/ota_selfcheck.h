@@ -41,8 +41,10 @@
  * "clean" right now and the clock must not commit the image. */
 #define OTA_SELFCHECK_FRESH_MS 15UL * 1000UL
 
-/* Bounded give-up (ticket 08): how long a pending (marker-carrying) image may run
- * without validating before the board marks it INVALID and reboots to
+/* Bounded give-up (ticket 08 policy, ticket 09 mechanics): how long a pending (marker-carrying) image may run
+ * without validating before the board corrupts the entry's stored CRC
+ * (the loader's one proven rejection gate; the adopt-write self-heals)
+ * and reboots to
  * the previous slot. The healthy path finishes in well under 90 s
  * (boot + Wi-Fi + the 60 s sustained window), so 10 minutes only ever
  * fires on an image that links-but-never-validates (or cannot link at
