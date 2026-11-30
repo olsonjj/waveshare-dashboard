@@ -140,7 +140,28 @@ pub fn prune_older_than(conn: &Connection, cutoff: &str) -> rusqlite::Result<usi
     conn.execute("DELETE FROM day WHERE date < ?1", params![cutoff])
 }
 
-/// Build the trailing 30 daily totals (`days_kwh`, index 29 = `today`) and
+/// Resync (ticket 04, READ-ONLY): the locally present `day` keys
+/// ("YYYY-MM-DD") in the inclusive range, in calendar order. Date
+/// strings are compared/sorted verbatim ISO keys, never re-derived.
+pub fn dates_in_range(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT date FROM day WHERE date >= ?1 AND date <= ?2 ORDER BY date")?;
+    let rows = stmt.query_map(params![from, to], |r| r.get::<_, String>(0))?;
+    Ok(rows.flatten().collect())
+}
+
+/// Resync (ticket 04, READ-ONLY): the full span of local history as
+/// (earliest, latest) `day` key, or `None` when the table has no rows.
+pub fn local_date_range(conn: &Connection) -> rusqlite::Result<Option<(String, String)>> {
+    conn.query_row("SELECT MIN(date), MAX(date) FROM day", [], |r| {
+        match (r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?) {
+            (Some(min), Some(max)) => Ok(Some((min, max))),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// The trailing 30 daily totals (`days_kwh`, index 29 = `today`) and
 /// trailing 26 Mon-Sun weekly totals (`weeks_kwh`, index 25 = current week)
 /// from persisted `day` rows plus `today_last_wh` for `today`. Missing days
 /// (and weeks with zero recorded days) stay `-1.0`.
@@ -330,6 +351,29 @@ mod tests {
         )
         .unwrap();
         assert!(load_today(&conn, D1).is_none(), "short blob -> fresh start");
+    }
+
+    /// Ticket 04 read-only helpers: present keys in a range and the full
+    /// local span (both verbatim ISO strings; schema/write paths untouched).
+    #[test]
+    fn resync_read_helpers_report_present_dates_and_span() {
+        let conn = tmp_db();
+        assert_eq!(local_date_range(&conn).unwrap(), None);
+        assert!(dates_in_range(&conn, "2026-11-01", "2026-11-30").unwrap().is_empty());
+
+        save_day_wh(&conn, "2026-11-03", 100);
+        save_day_wh(&conn, "2026-11-01", 100);
+        save_day_wh(&conn, "2026-11-22", 100);
+
+        assert_eq!(
+            local_date_range(&conn).unwrap(),
+            Some(("2026-11-01".to_string(), "2026-11-22".to_string()))
+        );
+        assert_eq!(
+            dates_in_range(&conn, "2026-11-01", "2026-11-05").unwrap(),
+            vec!["2026-11-01".to_string(), "2026-11-03".to_string()]
+        );
+        assert!(dates_in_range(&conn, "2026-11-05", "2026-11-10").unwrap().is_empty());
     }
 
     #[test]

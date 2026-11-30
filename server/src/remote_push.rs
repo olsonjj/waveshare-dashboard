@@ -89,6 +89,15 @@ pub struct Prepared {
     pushed: PushedDay,
 }
 
+impl Prepared {
+    /// The batch to upsert (read-only accessor for non-crate callers,
+    /// e.g. the resync walker counting its rows). The JSON shape is the
+    /// pusher's own `IngestBatch` — never re-serialized elsewhere.
+    pub fn batch(&self) -> &IngestBatch {
+        &self.batch
+    }
+}
+
 /// The remote pusher. Constructed once at startup (from env); owned by
 /// the poll thread, so `snapshot` needs no lock.
 pub struct RemotePusher {
@@ -129,22 +138,35 @@ impl RemotePusher {
     /// prepares zero rows (the metadata upsert is a harmless duplicate,
     /// idempotent on the remote's `(date, bucket_idx)`/date keys).
     pub fn prepare(&self, st: &DayState) -> Prepared {
-        // One shared row-collection shape; only the predicate differs:
+        // Only the row predicate differs from the shared full-day entry:
         // same day = diff against what the remote already has, fresh day
         // (first push or local-midnight rollover) = every bucket that
         // holds any data.
-        let rows: Vec<BucketRow> = {
-            let changed: Box<dyn Fn(usize) -> bool + '_> = match &self.snapshot {
-                Some(p) if p.date == st.date => Box::new(move |i| {
+        let rows = match &self.snapshot {
+            Some(p) if p.date == st.date => {
+                let changed = |i: usize| {
                     p.kwh[i] != st.kwh[i] || p.wh_start[i] != st.wh_start[i]
-                }),
-                _ => Box::new(|i| st.kwh[i] >= 0.0 || st.wh_start[i] >= 0.0),
-            };
-            (0..N_BUCKETS)
-                .filter(|&i| changed(i))
-                .filter_map(|i| bucket_row(st, i))
-                .collect()
+                };
+                day_rows(st, changed)
+            }
+            _ => full_day_rows(st),
         };
+        self.prepared(st, rows)
+    }
+
+    /// The shared full-day entry (ticket 04): exactly what a FRESH first
+    /// push of `st` would send — every bucket holding any data, expanded,
+    /// plus the day metadata. Both `prepare`'s fresh-day branch and the
+    /// resync walker build their batches through this one collection path
+    /// and push both through the same `push` (with the same bounded
+    /// retry), so resync cannot drift from the pusher's serialization.
+    pub fn prepare_full_day(&self, st: &DayState) -> Prepared {
+        self.prepared(st, full_day_rows(st))
+    }
+
+    /// The single `Prepared` construction: one `IngestBatch` (one shape
+    /// for push and resync) plus the snapshot to advance on success.
+    fn prepared(&self, st: &DayState, rows: Vec<BucketRow>) -> Prepared {
         Prepared {
             batch: IngestBatch {
                 v: 1,
@@ -233,6 +255,20 @@ fn from_vars(url: Option<String>, token: Option<String>) -> Option<RemotePusher>
             None
         }
     }
+}
+
+/// Every bucket of `st` holding any data — the fresh first-push row set
+/// (and the resync walker's row set, via `prepare_full_day`).
+fn full_day_rows(st: &DayState) -> Vec<BucketRow> {
+    day_rows(st, |i| st.kwh[i] >= 0.0 || st.wh_start[i] >= 0.0)
+}
+
+/// The expanded rows selected by `keep` (one shared collection path).
+fn day_rows(st: &DayState, keep: impl Fn(usize) -> bool) -> Vec<BucketRow> {
+    (0..N_BUCKETS)
+        .filter(|&i| keep(i))
+        .filter_map(|i| bucket_row(st, i))
+        .collect()
 }
 
 /// One expanded row; `None` when the slot holds no data at all (both

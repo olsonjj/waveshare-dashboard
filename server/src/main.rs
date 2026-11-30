@@ -1,5 +1,8 @@
 //! main.rs — service entry point: `just run` (or `cargo run` from server/).
 //!
+//! Or `resync --from YYYY-MM-DD` / `resync --full` (ticket 04): re-walk
+//! local history through the remote upsert path instead of serving.
+//!
 //! Starts three things:
 //!   1. the 60 s Envoy poller (folds samples into buckets, persists)
 //!   2. the 1 s TCP pusher (complete ScreenState JSON line per tick)
@@ -11,6 +14,8 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::NaiveDate;
+
 use solar_push_server::buckets::{self, DayState};
 use solar_push_server::clock::local_parts;
 use solar_push_server::config;
@@ -19,9 +24,32 @@ use solar_push_server::ota::{OtaMode, OtaParams};
 use solar_push_server::push::{now_epoch, serve_with_ota, OtaServeState};
 use solar_push_server::remote_push::RemotePusher;
 use solar_push_server::releases;
+use solar_push_server::resync::{self, ResyncTarget};
 use solar_push_server::store;
 
+/// `resync --help` / usage text (ticket 04, specs/spec-remote-history.md).
+const RESYNC_HELP: &str = "resync — re-walk local history through the remote upsert path
+
+USAGE:
+    solar-push-server resync --from YYYY-MM-DD   push every local day on/after FROM (inclusive)
+    solar-push-server resync --full              push the entire local history
+    solar-push-server resync --help              this text
+
+Environment (required, checked before anything is pushed):
+    REMOTE_URL   remote base URL (POST <REMOTE_URL>/ingest)
+    PUSH_TOKEN   ingest bearer token
+
+With either unset, resync fails with a nonzero exit and pushes nothing.
+Every day is upserted idempotently on (date, bucket_idx), so resync is
+safe to repeat and to run while the steady-state pusher is active; days
+with no local row are skipped and pushed nowhere.";
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("resync") {
+        std::process::exit(resync_cli(&args[1..]));
+    }
+
     let cfg = match config::load("config.toml") {
         Ok(c) => c,
         Err(e) => {
@@ -184,5 +212,88 @@ fn main() {
     if let Err(e) = serve_with_ota(listener, state, ota_serve) {
         eprintln!("[push] accept loop failed: {e}");
         std::process::exit(1);
+    }
+}
+
+/// The resync CLI: parse the target, check env config (before anything
+/// else is read — the clear unset-CONFIG error exits nonzero with nothing
+/// pushed), then walk local dates through the shared upsert path.
+fn resync_cli(args: &[String]) -> i32 {
+    let target = match resync_target(args) {
+        Ok(Some(t)) => t,
+        Ok(None) => return 0, // --help already printed
+        Err(()) => return 1,
+    };
+    let url = std::env::var("REMOTE_URL").ok().filter(|u| !u.trim().is_empty());
+    let token = std::env::var("PUSH_TOKEN").ok().filter(|t| !t.trim().is_empty());
+    let (Some(url), Some(token)) = (url, token) else {
+        eprintln!(
+            "resync: REMOTE_URL and PUSH_TOKEN must both be set in the environment — \
+             no destination, nothing was pushed"
+        );
+        eprintln!("{RESYNC_HELP}");
+        return 1;
+    };
+    let cfg = match config::load("config.toml") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("solar-push-server: {e}");
+            return 1;
+        }
+    };
+    let conn = match store::open(&cfg.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("solar-push-server: cannot open db {}: {e}", cfg.db_path);
+            return 1;
+        }
+    };
+    let (start, end) = match resync::resolve(&conn, &target) {
+        Ok(Some(range)) => range,
+        Ok(None) => {
+            println!("[resync] no local day rows in SQLite — nothing to push");
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("solar-push-server: {e}");
+            return 1;
+        }
+    };
+    match resync::run(&conn, start, end, url.trim(), token.trim()) {
+        Ok(summary) => {
+            println!("{}", resync::format_summary(&start, &end, &summary));
+            resync::exit_code(&summary)
+        }
+        Err(e) => {
+            eprintln!("solar-push-server: {e}");
+            1
+        }
+    }
+}
+
+/// Parse `resync`'s flags: exactly one of `--from YYYY-MM-DD` / `--full`
+/// (anything else is usage), or `--help`. `Ok(None)` = help already
+/// printed (exit 0), `Err(())` = usage error (exit 1).
+fn resync_target(args: &[String]) -> Result<Option<ResyncTarget>, ()> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{RESYNC_HELP}");
+        return Ok(None);
+    }
+    match args {
+        [flag, val] if flag == "--from" => {
+            match NaiveDate::parse_from_str(val, "%Y-%m-%d") {
+                Ok(from) => Ok(Some(ResyncTarget::From { from })),
+                Err(_) => {
+                    eprintln!("resync: --from expects YYYY-MM-DD, got '{val}'");
+                    Err(())
+                }
+            }
+        }
+        [flag] if flag == "--full" => Ok(Some(ResyncTarget::Full)),
+        _ => {
+            eprintln!("resync: expected exactly one of --from YYYY-MM-DD or --full");
+            eprintln!("{RESYNC_HELP}");
+            Err(())
+        }
     }
 }
