@@ -694,3 +694,27 @@ apply to production tag flips.
   retired.
 - Server config now rests at production posture: mode auto, tag
   v1.3.0, 2048/2. Watcher record: `~/.glitchwatch/serial.log`.
+
+## 2026-11-30: remote-history web app — Vercel deployment posture (recorded, not yet deployed)
+
+Ticket 01 (PR #23) landed the code; the live deploy was deliberately deferred (no
+non-interactive Vercel/Neon path from a child session; ticket 05 owns cutover).
+So it is not silently lost before tickets 02/05:
+
+- **Project**: set Vercel project **Root Directory = `web/`** (dashboard "General
+  → Root Directory", or `vercel link` / `vercel git` setup with `--cwd web`).
+  `vercel.json` does not carry `rootDirectory` — it is a project setting, hence
+  this note.
+- **Framework preset**: Other/Vite; `web/` builds with `npm run build` (Vite +
+  Nitro, Node ≥ 22.18 — type stripping needed by `node db/migrate.ts` and the
+  test harness). Output is serverless-ready; Nitro targets the supported
+  runtime.
+- **Database**: Vercel Postgres integration (Neon-backed) → env `DATABASE_URL`.
+  The app reads `DATABASE_URL` or `POSTGRES_URL` from env only
+  (`web/src/db-url.ts`); **no secrets are committed anywhere**.
+- **Ingest token (ticket 02)**: bearer token travels as an env var (spec naming:
+  PUSH_TOKEN; server env: REMOTE_URL/PUSH_TOKEN on the Mac side). The token is
+  minted once at cutover and stored host-side on the Mac; nothing to commit.
+- **Region**: Vercel default (nearest to the user) — spec Further Notes default.
+- **Healthcheck after deploy**: `GET /api/health` (also confirms a DB
+  round-trip; 503 when the DB env is unset).

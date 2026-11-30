@@ -8,16 +8,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import postgres from 'postgres'
-
-const DATABASE_ENV_VARS = ['DATABASE_URL', 'POSTGRES_URL'] as const
-
-export function databaseUrl(): string | undefined {
-  for (const name of DATABASE_ENV_VARS) {
-    const value = process.env[name]
-    if (value) return value
-  }
-  return undefined
-}
+import { DATABASE_ENV_VARS, databaseUrl } from '../src/db-url.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const migrationsDir = join(here, 'migrations')

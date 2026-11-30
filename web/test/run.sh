@@ -19,9 +19,23 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
+
+# The pooled postgres client keeps the nitro node server's event loop
+# alive past its graceful close ("Server closed successfully" yet the
+# process lingers), so a bare kill+wait can block forever: TERM, give it
+# a short grace, then KILL.
+stop_server() {
+  kill "$1" >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$1" >/dev/null 2>&1 || true
+  wait "$1" 2>/dev/null || true
+}
+
 cleanup() {
-  [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" >/dev/null 2>&1 || true
-  [ -n "${SERVER_PID:-}" ] && wait "$SERVER_PID" 2>/dev/null || true
+  [ -n "${SERVER_PID:-}" ] && stop_server "$SERVER_PID"
   docker rm -f "$PG_CONTAINER" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -69,8 +83,7 @@ grep -q '"ok": true' /tmp/wh-health.json
 grep -q '"db": "reachable"' /tmp/wh-health.json
 echo "built app health route OK"
 
-kill "$SERVER_PID" >/dev/null 2>&1 || true
-wait "$SERVER_PID" 2>/dev/null || true
+stop_server "$SERVER_PID"
 SERVER_PID=""
 
 echo "== built app without DB config: health route degrades to 503 (unconfigured, no fake data)"

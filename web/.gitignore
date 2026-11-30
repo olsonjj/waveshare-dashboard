@@ -4,3 +4,4 @@ dist/
 .output/
 .vercel/
 *.tsbuildinfo
+.tanstack/
