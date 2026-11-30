@@ -11,4 +11,5 @@ pub mod ota;
 pub mod push;
 pub mod remote_push;
 pub mod releases;
+pub mod resync;
 pub mod store;
