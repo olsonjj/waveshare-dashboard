@@ -6,7 +6,7 @@
 // "Today"/the anchor date comes from the payload (the pusher's date), never
 // the browser clock, so off-timezone viewers see the day the server fills.
 import { useEffect, useState } from 'react'
-import type { HistoryBucketRow, HistoryResponse } from '~/history.ts'
+import type { HistoryBucketRow, HistoryDay, HistoryResponse } from '~/history.ts'
 
 const POLL_MS = 60_000
 const BUCKETS_PER_DAY = 96 // 15-minute slots; index 0 = 12:00 AM (device parity)
@@ -35,6 +35,18 @@ export function weekStartOf(date: string): string {
 
 export function sumKwh(rows: HistoryBucketRow[]): number {
   return rows.reduce((acc, r) => acc + (r.kwh ?? 0), 0)
+}
+
+// Latest date across both collections in ONE pass — verbatim dates compare
+// lexicographically = chronologically (the same property the /history range
+// filter relies on), so no parse and no sort. O(n) over the whole payload
+// per render instead of the previous two O(n log n) sorts
+// (vercel-react-best-practices: js-min-max-loop, js-combine-iterations).
+export function latestDate(rows: HistoryBucketRow[], days: HistoryDay[]): string | null {
+  let max: string | null = null
+  for (const r of rows) if (max === null || r.date > max) max = r.date
+  for (const d of days) if (max === null || d.date > max) max = d.date
+  return max
 }
 
 // The in-flight bucket's kWh is the energy accrued in the current 15-minute
@@ -223,6 +235,24 @@ function TabButton(props: { text: string; active: boolean; onClick: () => void }
 
 type Tab = 'solar' | 'history'
 
+/* Static JSX hoisted out of render paths (rendering-hoist-jsx): identical
+ * every render, built once at module load. Shared element objects are
+ * immutable, so reuse across renders is safe. */
+const DAY_X_AXIS = (
+  <div className="mt-1 flex text-[10px] text-dash-faint">
+    <span className="flex-1">12:00 AM</span>
+    <span className="flex-1 text-center">6:00 AM</span>
+    <span className="flex-1 text-center">12:00 PM</span>
+    <span className="flex-1 text-center">6:00 PM</span>
+    <span className="w-2 text-right">24</span>
+  </div>
+)
+
+// Device-parity x-index tables (dashboard_ui.cpp XIDX_D / XIDX_W constant
+// tables) — allocated once, not per render of HistoryPanel.
+const XIDX_D: readonly number[] = [0, 5, 10, 15, 20, 25, 29]
+const XIDX_W: readonly number[] = [0, 5, 10, 15, 20, 25]
+
 export default function Dashboard() {
   const load = useDashboardData()
   const [tab, setTab] = useState<Tab>('solar')
@@ -231,8 +261,8 @@ export default function Dashboard() {
   const rows = body?.rows ?? []
   const daysMeta = body?.days ?? []
 
-  const rowDates = rows.map((r) => r.date)
-  const today = rowDates.length > 0 ? rowDates.toSorted().at(-1)! : (daysMeta.map((d) => d.date).toSorted().at(-1) ?? null)
+  // payload-anchored "today": the pusher's date, one pass, no sort
+  const today = latestDate(rows, daysMeta)
   const todayRows = rows.filter((r) => r.date === today)
   const slots = todayRows.length > 0 ? chartSeries(todayRows) : []
   const activeLast = slots.toReversed().findIndex((v) => !Number.isNaN(v))
@@ -337,13 +367,7 @@ export default function Dashboard() {
                 </div>
               </div>
               {/* x-axis: quarter-day boundaries (device labels every 6 h) */}
-              <div className="mt-1 flex text-[10px] text-dash-faint">
-                <span className="flex-1">12:00 AM</span>
-                <span className="flex-1 text-center">6:00 AM</span>
-                <span className="flex-1 text-center">12:00 PM</span>
-                <span className="flex-1 text-center">6:00 PM</span>
-                <span className="w-2 text-right">24</span>
-              </div>
+              {DAY_X_AXIS}
             </section>
 
             {/* day metadata: what the Rust day-table holds, shown verbatim */}
@@ -415,8 +439,8 @@ function HistoryPanel(props: { rows: HistoryBucketRow[]; anchor: string }) {
     mode,
   )
 
-  // x-axis labels: every 5th index + the live period (device XIDX tables).
-  const xIdxs = mode === 'daily' ? [0, 5, 10, 15, 20, 25, 29] : [0, 5, 10, 15, 20, 25]
+  // x-axis labels: every 5th index + the live period (device XIDX tables)
+  const xIdxs = mode === 'daily' ? XIDX_D : XIDX_W
   const xLabel = (idx: number): string => {
     if (idx === liveIdx) return mode === 'daily' ? 'Today' : 'This wk'
     return mdOf(mode === 'daily' ? (active as { dates: string[] }).dates[idx] : (active as { starts: string[] }).starts[idx])
