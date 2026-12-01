@@ -206,6 +206,21 @@ function Card(props: { accent: string; title: string; children: React.ReactNode 
   )
 }
 
+function TabButton(props: { text: string; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      onClick={props.onClick}
+      className={`pointer-events-auto rounded-md border px-3.5 py-1.5 text-xs font-semibold tracking-[0.14em] transition-colors ${
+        props.active
+          ? 'border-dash-amber/60 bg-dash-amber-tint text-dash-amber'
+          : 'border-dash-border bg-dash-panel text-dash-dim hover:border-dash-dim hover:text-dash-text'
+      }`}
+    >
+      {props.text}
+    </button>
+  )
+}
+
 type Tab = 'solar' | 'history'
 
 export default function Dashboard() {
@@ -243,20 +258,10 @@ export default function Dashboard() {
       <div className="mx-auto max-w-5xl px-4 py-6">
         {/* header: the two device tabs + LIVE / network pills */}
         <header className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-dash-border bg-dash-panel-deep px-4 py-3">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setTab('solar')}
-              className={`text-sm font-bold tracking-[0.18em] ${tab === 'solar' ? 'text-dash-amber' : 'text-dash-dim hover:text-dash-text'}`}
-            >
-              SOLAR TELEMETRY
-            </button>
-            <button
-              onClick={() => setTab('history')}
-              className={`text-sm font-bold tracking-[0.18em] ${tab === 'history' ? 'text-dash-amber' : 'text-dash-dim hover:text-dash-text'}`}
-            >
-              HISTORY
-            </button>
-            {live && <Pill text="LIVE" className="bg-dash-amber-tint text-dash-amber" />}
+          <div className="flex items-center gap-2">
+            <TabButton text="SOLAR TELEMETRY" active={tab === 'solar'} onClick={() => setTab('solar')} />
+            <TabButton text="HISTORY" active={tab === 'history'} onClick={() => setTab('history')} />
+            {live && <Pill text="LIVE" className="ml-1 bg-dash-amber-tint text-dash-amber" />}
           </div>
           <div className="flex items-center gap-3">
             {lastUpdated && <Pill text={`Last updated: ${lastUpdated}`} className="bg-dash-amber-tint text-dash-amber" />}
