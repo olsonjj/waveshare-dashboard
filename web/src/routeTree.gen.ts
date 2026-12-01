@@ -9,10 +9,16 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as IndexRouteImport } from './routes/index'
 import { Route as HistoryRouteImport } from './routes/history'
 import { Route as IngestRouteImport } from './routes/ingest'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const HistoryRoute = HistoryRouteImport.update({
   id: '/history',
   path: '/history',
@@ -30,30 +36,34 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
 } as any)
 
 export interface FileRoutesByFullPath {
+  '/': typeof IndexRoute
   '/history': typeof HistoryRoute
   '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRoutesByTo {
+  '/': typeof IndexRoute
   '/history': typeof HistoryRoute
   '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
+  '/': typeof IndexRoute
   '/history': typeof HistoryRoute
   '/ingest': typeof IngestRoute
   '/api/health': typeof ApiHealthRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/history' | '/ingest' | '/api/health'
+  fullPaths: '/' | '/history' | '/ingest' | '/api/health'
   fileRoutesByTo: FileRoutesByTo
-  to: '/history' | '/ingest' | '/api/health'
-  id: '__root__' | '/history' | '/ingest' | '/api/health'
+  to: '/' | '/history' | '/ingest' | '/api/health'
+  id: '__root__' | '/' | '/history' | '/ingest' | '/api/health'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
+  IndexRoute: typeof IndexRoute
   HistoryRoute: typeof HistoryRoute
   IngestRoute: typeof IngestRoute
   ApiHealthRoute: typeof ApiHealthRoute
@@ -61,6 +71,13 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/history': {
       id: '/history'
       path: '/history'
@@ -86,6 +103,7 @@ declare module '@tanstack/react-router' {
 }
 
 const rootRouteChildren: RootRouteChildren = {
+  IndexRoute: IndexRoute,
   HistoryRoute: HistoryRoute,
   IngestRoute: IngestRoute,
   ApiHealthRoute: ApiHealthRoute,
