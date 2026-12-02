@@ -14,6 +14,7 @@
 #include "ota_board.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <Update.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
@@ -23,13 +24,20 @@
 #include "dashboard_ui.h"
 #include "esp_display_panel.hpp"
 #include "esp_lv_adapter_arduino.h"
+#include "fw_version.h"
 #include "ota_otadata.h"
 #include "ota_receiver.h"
 #include "ota_selfcheck.h"
 
+#include <time.h>
+
 /* Forward: the otadata lifecycle glue (defined below, before the
  * pending-verify section) — the sink's commit tail calls it. */
 static void ota_otadata_arm_pending_verify(void);
+
+/* Forward: the SYSTEM tab install stamp — the sink's commit tail also
+ * calls this (defined in the install-stamp section below). */
+static void ota_installed_stamp(void);
 
 /* ---------- staging sink: PSRAM during the transfer, ONE flash pass
  * at the end (ticket 05) ---------- */
@@ -134,6 +142,9 @@ public:
              * arms in the label region instead. A failure here boots the
              * image as pre-validated — no rollback safety this install. */
             ota_otadata_arm_pending_verify();
+            /* identity-keyed install stamp for the SYSTEM tab's
+             * "Updated <date>" (fast NVS write; the panel is dark). */
+            ota_installed_stamp();
         } else {
             Serial.println("[ota] install: flash commit FAILED — discarding, no reboot");
             Update.abort();
@@ -402,8 +413,51 @@ static void ota_boot_count_tick(void)
                   (unsigned)attempts, (unsigned)OTA_BOOT_ATTEMPTS_MAX);
 }
 
+/* ---------- install-time stamp (SYSTEM tab "Updated <date>") ----------
+ *
+ * Plain NVS info (not the otadata label machinery): ident KEYED, so a
+ * stamp is only trusted by the build that wrote it. A manual USB flash
+ * leaves the old (ident-mismatched) stamp behind — ota_board_init wipes
+ * it on first boot and the UI falls back to the build epoch, which for
+ * a manual flash is within minutes of the actual flash. */
+static const char *OTA_STAMP_NS = "otainfo";
+
+void ota_installed_stamp(void)
+{
+    Preferences prefs;
+    if (!prefs.begin(OTA_STAMP_NS, false)) {
+        Serial.println("[ota] install stamp: NVS begin failed (non-fatal)");
+        return;
+    }
+    time_t now = time(nullptr);
+    prefs.putString("ident", FW_VERSION_IDENT);
+    prefs.putBytes("epoch", &now, sizeof(now));
+    prefs.end();
+}
+
+bool ota_board_installed_at(time_t *out_epoch)
+{
+    Preferences prefs;
+    if (!prefs.begin(OTA_STAMP_NS, true)) return false;
+    bool ok = prefs.getString("ident", "") == FW_VERSION_IDENT;
+    time_t t = 0;
+    if (ok) ok = prefs.getBytes("epoch", &t, sizeof(t)) == sizeof(t) && t > 0;
+    prefs.end();
+    if (ok && out_epoch != nullptr) *out_epoch = t;
+    return ok;
+}
+
+static void ota_installed_boot_check(void)
+{
+    Preferences prefs;
+    if (!prefs.begin(OTA_STAMP_NS, false)) return;
+    if (prefs.getString("ident", "") != FW_VERSION_IDENT) prefs.clear();
+    prefs.end();
+}
+
 void ota_board_init(void)
 {
+    ota_installed_boot_check();
     ota_receiver_init(&s_sink, &s_sha, &s_reboot, ota_board_log);
 
     /* pending detection via the label marker (the old esp-state read

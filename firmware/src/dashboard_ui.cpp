@@ -33,6 +33,13 @@
 
 using namespace ui;
 
+/* build wall-clock (pre-build generated, pre_build_version.py). A fresh
+ * checkout rendering via hostsim before any pio build lacks the regenerated
+ * header — fall back to "unknown" instead of failing to compile. */
+#ifndef FW_BUILD_EPOCH
+#define FW_BUILD_EPOCH (-1LL)
+#endif
+
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
@@ -377,6 +384,7 @@ enum {
     SYS_RSSI, SYS_PUSH, SYS_SERVER, SYS_LINE_N
 };
 static lv_obj_t *s_sys_val[SYS_LINE_N];
+static lv_obj_t *s_sys_build_lbl;     /* "Updated/Built <date>" (BUILD IDENTITY card) */
 static lv_obj_t *s_reboot_btn, *s_reboot_lbl;
 static lv_obj_t *s_reboot_bar;        /* hold progress (hidden unless held) */
 static lv_obj_t *s_reboot_hint_lbl;   /* hold instruction or disable reason */
@@ -615,19 +623,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_add_flag(ul2, LV_OBJ_FLAG_HIDDEN);
     tab_underline[2] = ul2;
 
-    /* --- right cluster: signal bars, clock --- */
-    static const uint8_t bar_h[3] = {6, 10, 14};
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *bar = lv_obj_create(header);
-        lv_obj_set_size(bar, 5, bar_h[i]);
-        lv_obj_set_pos(bar, 635 + i * 9, 34 - bar_h[i]);   /* bottom-aligned */
-        lv_obj_set_style_pad_all(bar, 0, 0);
-        lv_obj_set_style_bg_color(bar, green(), 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(bar, 1, 0);
-        lv_obj_set_style_border_width(bar, 0, 0);
-        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    }
+    /* --- right cluster: clock --- */
 
     s_link_pill = make_pill(header, "NETWORK LOST", color_alert(), opa_tint_14,
                             true, danger_tint(), FONT_BODY);
@@ -1346,6 +1342,31 @@ static void apply_system(void)
     bool allowed = sys_reboot_allowed(reason, sizeof(reason));
     if (!allowed && s_hold_active) cancel_hold();   /* guard flipped */
 
+    /* install/build wall clock: true commit time for OTA installs (NVS
+     * stamp keyed to this build's identity); a manual flash has no
+     * on-board record, so it falls back to the build epoch */
+    const char *prefix;
+    time_t stamp_t = 0;
+#if defined(ARDUINO)
+    if (ota_board_installed_at(&stamp_t)) {
+        prefix = "Updated";
+    } else
+#endif
+    {
+        stamp_t = (time_t)FW_BUILD_EPOCH;
+        prefix = "Built";
+    }
+    if (stamp_t > 0) {
+        char tbuf[32];
+        struct tm tmbuf;
+        localtime_r(&stamp_t, &tmbuf);
+        strftime(tbuf, sizeof(tbuf), "%m/%d/%y %H:%M", &tmbuf);
+        snprintf(buf, sizeof(buf), "%s %s", prefix, tbuf);
+    } else {
+        snprintf(buf, sizeof(buf), "--");
+    }
+    lv_label_set_text(s_sys_build_lbl, buf);
+
 #if defined(ARDUINO)
     lv_label_set_text(s_sys_val[SYS_RESET],
                       reset_reason_text(esp_reset_reason()));
@@ -1404,6 +1425,8 @@ static void build_system_panel(lv_obj_t *parent)
     card_accent(card, solar_amber());
     make_label(card, "BUILD IDENTITY", FONT_BODY, text_dim(), 20, 10);
     make_label(card, FW_VERSION_IDENT, FONT_STAT, solar_amber(), 20, 44);
+    s_sys_build_lbl = make_label(card, "--", FONT_BODY, text_dim(), 0, 0);
+    lv_obj_align(s_sys_build_lbl, LV_ALIGN_TOP_RIGHT, -20, 58);
 
     /* diagnostics card */
     lv_obj_t *diag = make_panel(parent, 776, 284);
