@@ -1,15 +1,16 @@
 /**
- * dashboard_ui.h — two-tab dashboard: Solar telemetry + History
- * (30-day / 26-week production views). Live data arrives via the push
- * stream setters below; every setter buffers — the 1 Hz coalesce timer
- * applies pending updates in one frame (see dashboard_ui.cpp).
+ * dashboard_ui.h — tabbed dashboard: Solar telemetry, History
+ * (30-day / 26-week production views), and SYSTEM (on-screen service
+ * view + guarded soft-reboot escape hatch). Live data arrives via the
+ * push stream setters below; every setter buffers — the 1 Hz coalesce
+ * timer applies pending updates in one frame (see dashboard_ui.cpp).
  */
 #ifndef DASHBOARD_UI_H
 #define DASHBOARD_UI_H
 
 #include <lvgl.h>
 
-/* Creates the two-tab dashboard on the active screen and starts its update timer. */
+/* Creates the three-tab dashboard on the active screen and starts its update timer. */
 void dashboard_ui_init(void);
 
 /* Switch tabs programmatically (host simulator / tests). */

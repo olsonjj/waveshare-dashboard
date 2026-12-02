@@ -77,6 +77,11 @@ static NetworkClient sock;
 static char line_buf[LINE_BUF_LEN];
 static size_t line_len = 0;
 static uint32_t last_line_ms = 0;   /* last complete line (staleness watchdog) */
+/* Cached endpoint "ip:port" of the LINKED socket, owned by the tick
+ * (loop task): a UI-task remoteIP() probe would race the tick's
+ * sock.stop()/connect(). Cleared whenever the state machine is not
+ * LINKED; written only at link time. */
+static char endpoint_cache[24] = "";
 
 static void enter_state(PushState s)
 {
@@ -364,6 +369,9 @@ void push_client_init(void)
 
 void push_client_tick(void)
 {
+    /* endpoint cache lifecycle: only the LINKED state keeps it */
+    if (state != LINKED && endpoint_cache[0] != '\0') endpoint_cache[0] = '\0';
+
     switch (state) {
     case WIFI_DISABLED:
         break;
@@ -407,6 +415,9 @@ void push_client_tick(void)
                 send_hello();   /* every (re)connect announces the build */
                 line_len = 0;
                 last_line_ms = millis();   /* grace period starts now */
+                snprintf(endpoint_cache, sizeof(endpoint_cache), "%s:%u",
+                         sock.remoteIP().toString().c_str(),
+                         (unsigned)PUSH_SERVER_PORT);
                 enter_state(LINKED);
             } else {
                 next_action_ms = millis() + SOCK_RETRY_MS;
@@ -469,8 +480,5 @@ uint32_t push_client_last_line_age_s(void)
 void push_client_endpoint(char *out, size_t out_len)
 {
     if (out == nullptr || out_len == 0) return;
-    out[0] = '\0';
-    if (state != LINKED) return;
-    snprintf(out, out_len, "%s:%u",
-             sock.remoteIP().toString().c_str(), (unsigned)PUSH_SERVER_PORT);
+    snprintf(out, out_len, "%s", endpoint_cache);
 }

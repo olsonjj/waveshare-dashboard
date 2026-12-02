@@ -602,7 +602,9 @@ static void build_header(lv_obj_t *scr)
 
     s_link_pill = make_pill(header, "NETWORK LOST", color_alert(), opa_tint_14,
                             true, danger_tint(), FONT_BODY);
-    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);  /* left of the signal bars */
+    /* placement provisional: re-pinned onto the screen (bottom banner)
+     * in dashboard_ui_init — the SYSTEM tab collides with this spot */
+    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);
     lv_obj_add_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *clk = lv_obj_create(header);
@@ -1401,7 +1403,11 @@ static void build_system_panel(lv_obj_t *parent)
     lv_label_set_text(s_reboot_lbl, "REBOOT");
     lv_obj_set_style_text_font(s_reboot_lbl, font(FONT_TITLE), 0);
     lv_obj_center(s_reboot_lbl);
-    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_ALL, nullptr);
+    /* press-and-hold semantics: the three codes explicitly, matching
+     * the repo's specific-code event_cb pattern */
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_RELEASED, nullptr);
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_PRESS_LOST, nullptr);
 
     s_reboot_bar = lv_bar_create(diag);
     lv_obj_set_size(s_reboot_bar, 200, 10);
@@ -1596,6 +1602,14 @@ void dashboard_ui_init(void)
     lv_obj_set_style_pad_all(panel_system, 0, 0);
     lv_obj_clear_flag(panel_system, LV_OBJ_FLAG_SCROLLABLE);
     build_system_panel(panel_system);
+
+    /* NETWORK LOST pill: promoted out of the header — the SYSTEM tab
+     * (x=444..562) would collide with its old right-anchored header spot.
+     * It re-pins as a bottom-center banner: screen-level alarm, over the
+     * card borders only (created before the ota view/blank layers, which
+     * still cover it). The header keeps its look for both other tabs. */
+    lv_obj_set_parent(s_link_pill, scr);
+    lv_obj_align(s_link_pill, LV_ALIGN_BOTTOM_MID, 0, -6);
 
     /* firmware identity, bottom-right (spec-ota "Firmware identity on
      * screen"); created before the update view so the view covers it */
