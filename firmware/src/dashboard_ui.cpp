@@ -649,10 +649,10 @@ static void build_header(lv_obj_t *scr)
 /* ------------------------------------------------------------------ */
 /* solar tab                                                           */
 /* ------------------------------------------------------------------ */
-static void card_accent(lv_obj_t *card, lv_color_t c)
+static void card_accent(lv_obj_t *card, lv_color_t c, int h = 106)
 {
     lv_obj_t *a = lv_obj_create(card);
-    lv_obj_set_size(a, 4, 106);
+    lv_obj_set_size(a, 4, h);
     lv_obj_align(a, LV_ALIGN_LEFT_MID, 2, 0);
     lv_obj_set_style_bg_color(a, c, 0);
     lv_obj_set_style_bg_opa(a, LV_OPA_COVER, 0);
@@ -1431,7 +1431,7 @@ static void build_system_panel(lv_obj_t *parent)
     /* diagnostics card */
     lv_obj_t *diag = make_panel(parent, 776, 284);
     lv_obj_set_pos(diag, 12, 132);
-    card_accent(diag, color_yield());
+    card_accent(diag, color_yield(), 280);   /* default 106 fits the small cards */
     make_label(diag, "DIAGNOSTICS", FONT_TITLE, text(), 18, 10);
 
     static const char *const LBL[SYS_LINE_N] = {
