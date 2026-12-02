@@ -11,7 +11,7 @@
 #include <time.h>
 #include "dashboard_ui.h"
 #include "ui_tokens.h"
-#include "fw_version.h"   /* generated build identity (tiny corner label) */
+#include "fw_version.h"   /* generated build identity (SYSTEM tab card) */
 
 #include <cstdint>
 #include <cstdio>
@@ -257,6 +257,7 @@ static lv_obj_t *make_dash(lv_obj_t *parent, lv_color_t c, int line_w,
 /* module state & chart geometry                                       */
 /* ------------------------------------------------------------------ */
 static lv_obj_t *tab_btn[3];
+static lv_obj_t *tab_icon[3];    /* canvas icons — dimmed on inactive tabs */
 static lv_obj_t *tab_underline[3];
 static lv_obj_t *s_power_val_lbl = nullptr;   /* kW value */
 static lv_obj_t *s_power_peak_lbl = nullptr;  /* peak row */
@@ -271,7 +272,6 @@ static lv_obj_t *s_ota_title_lbl = nullptr;
 static lv_obj_t *s_ota_prog_lbl = nullptr;
 static lv_obj_t *s_ota_reconn_lbl = nullptr; /* Reconnecting line */
 static lv_obj_t *s_screen_blank = nullptr;   /* install-phase black cover */
-static lv_obj_t *s_fw_lbl = nullptr;         /* firmware identity, bottom-right */
 
 /* ---- coalesced update buffers ---------------------------------------
  * Full-refresh RGB mode makes every invalidation a full 800x480 re-render
@@ -412,7 +412,13 @@ static void select_tab(int idx)
     sel_tab = idx;
     for (int i = 0; i < 3; i++) {
         bool on = (i == sel_tab);
-        lv_obj_set_style_bg_opa(tab_btn[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        /* idle tabs still read as tabs: a quiet slate chip + hairline
+         * border, one step fainter than the active amber fill */
+        lv_obj_set_style_bg_color(tab_btn[i], on ? amber_tint() : tab_idle(), 0);
+        lv_obj_set_style_bg_opa(tab_btn[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(tab_btn[i], border(), 0);
+        lv_obj_set_style_border_width(tab_btn[i], on ? 0 : 1, 0);
+        lv_obj_set_style_img_opa(tab_icon[i], on ? LV_OPA_COVER : LV_OPA_40, 0);
         lv_obj_set_style_text_color(tab_title[i],
                                     on ? solar_amber() : text_dim(), 0);
         if (on) lv_obj_clear_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
@@ -491,6 +497,7 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_t *sun = make_sun_icon(b0);
     lv_obj_align(sun, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[0] = sun;
 
     lv_obj_t *t0 = lv_label_create(b0);
     tab_title[0] = t0;
@@ -519,6 +526,7 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_t *hist_ico = make_hist_icon(b1);
     lv_obj_align(hist_ico, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[1] = hist_ico;
 
     lv_obj_t *t1 = lv_label_create(b1);
     tab_title[1] = t1;
@@ -565,6 +573,7 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_t *gear = make_gear_icon(b2);
     lv_obj_align(gear, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[2] = gear;
 
     lv_obj_t *t2 = lv_label_create(b2);
     tab_title[2] = t2;
@@ -1610,11 +1619,6 @@ void dashboard_ui_init(void)
      * still cover it). The header keeps its look for both other tabs. */
     lv_obj_set_parent(s_link_pill, scr);
     lv_obj_align(s_link_pill, LV_ALIGN_BOTTOM_MID, 0, -6);
-
-    /* firmware identity, bottom-right (spec-ota "Firmware identity on
-     * screen"); created before the update view so the view covers it */
-    s_fw_lbl = make_label(scr, FW_VERSION_IDENT, FONT_SMALL, text_faint(), 0, 0);
-    lv_obj_align(s_fw_lbl, LV_ALIGN_BOTTOM_RIGHT, -8, -4);
 
     /* --- full-screen "Updating Firmware" view (spec-ota "Board UI"):
      * static content behind the transfer; applied by the 1 Hz timer --- */
