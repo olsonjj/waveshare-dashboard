@@ -422,7 +422,7 @@ static void ota_boot_count_tick(void)
  * a manual flash is within minutes of the actual flash. */
 static const char *OTA_STAMP_NS = "otainfo";
 
-void ota_installed_stamp(void)
+static void ota_installed_stamp(void)
 {
     Preferences prefs;
     if (!prefs.begin(OTA_STAMP_NS, false)) {

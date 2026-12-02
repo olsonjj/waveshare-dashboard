@@ -22,6 +22,7 @@
 #include <Arduino.h>             /* millis(), ESP heap getters, WiFi.RSSI */
 #include <esp_heap_caps.h>
 #include <esp_system.h>          /* esp_reset_reason() */
+#include <esp_timer.h>           /* 64-bit uptime (millis() wraps ~49.7 d) */
 #include <WiFi.h>
 #include "push_client.h"         /* link state / endpoint accessors */
 #include "ota_board.h"           /* pending-verify state (reboot guard) */
@@ -33,9 +34,10 @@
 
 using namespace ui;
 
-/* build wall-clock (pre-build generated, pre_build_version.py). A fresh
- * checkout rendering via hostsim before any pio build lacks the regenerated
- * header — fall back to "unknown" instead of failing to compile. */
+/* build wall-clock (pre-build generated, pre_build_version.py). Fallback
+ * covers a STALE header (generated before FW_BUILD_EPOCH existed and the
+ * hostsim runs without a pio build); a header missing entirely is now
+ * handled by the hostsim/build.sh stub, not here. */
 #ifndef FW_BUILD_EPOCH
 #define FW_BUILD_EPOCH (-1LL)
 #endif
@@ -1204,7 +1206,7 @@ static void build_history_chart_card(lv_obj_t *parent)
 /* system tab (service / escape hatch)                                 */
 /* ------------------------------------------------------------------ */
 
-/* Millisecond tick for the hold progress + the uptime line. */
+/* Millisecond tick for the hold progress (wrap-safe: unsigned delta). */
 static uint32_t ui_ms(void)
 {
 #if defined(ARDUINO)
@@ -1331,11 +1333,18 @@ static void apply_system(void)
     if (!s_sys_val[0]) return;   /* init not run yet */
 
     char buf[56];
-    uint32_t up_s = ui_ms() / 1000UL;
-    snprintf(buf, sizeof(buf), "%lud %luh %lum",
-             (unsigned long)(up_s / 86400UL),
-             (unsigned long)((up_s % 86400UL) / 3600UL),
-             (unsigned long)((up_s % 3600UL) / 60UL));
+#if defined(ARDUINO)
+    /* esp_timer, not millis(): the 64-bit µs counter must survive an
+     * always-on past millis()' 49.7-day wrap — the whole point of a
+     * service screen's uptime line. */
+    uint64_t up_s = (uint64_t)(esp_timer_get_time() / 1000000LL);
+#else
+    uint64_t up_s = (uint64_t)(ui_ms() / 1000UL);
+#endif
+    snprintf(buf, sizeof(buf), "%llud %lluh %llum",
+             (unsigned long long)(up_s / 86400ULL),
+             (unsigned long long)((up_s % 86400ULL) / 3600ULL),
+             (unsigned long long)((up_s % 3600ULL) / 60ULL));
     lv_label_set_text(s_sys_val[SYS_UPTIME], buf);
 
     char reason[48];
@@ -1360,7 +1369,7 @@ static void apply_system(void)
         char tbuf[32];
         struct tm tmbuf;
         localtime_r(&stamp_t, &tmbuf);
-        strftime(tbuf, sizeof(tbuf), "%m/%d/%y %H:%M", &tmbuf);
+        strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &tmbuf);
         snprintf(buf, sizeof(buf), "%s %s", prefix, tbuf);
     } else {
         snprintf(buf, sizeof(buf), "--");
