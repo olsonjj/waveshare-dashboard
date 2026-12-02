@@ -11,6 +11,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <time.h>
 
 namespace esp_panel::drivers {
 class Backlight;   /* the Waveshare board lib's driver (CH422G switch) */
@@ -51,3 +52,18 @@ void ota_board_transfer_tick(void);
  * notice + ESP.restart run here, after the done status has gone out).
  */
 void ota_board_reboot_pump(void);
+
+/**
+ * True while this boot is still a pending-verify image (its selfcheck
+ * has not yet cleared the marker). The SYSTEM tab's soft-reboot guard:
+ * a manual restart inside that window falsely rolls a good image back.
+ */
+bool ota_board_pending_verify(void);
+
+/**
+ * When this build was installed, if it was installed by ON-BOARD OTA:
+ * the commit-time wall clock, stamped in NVS and only trusted while the
+ * stored identity matches this build (see ota_board.cpp). A manual USB
+ * flash has no on-board record — callers fall back to FW_BUILD_EPOCH.
+ */
+bool ota_board_installed_at(time_t *out_epoch);

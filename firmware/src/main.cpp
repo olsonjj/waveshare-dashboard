@@ -18,6 +18,7 @@
 #include "dashboard_ui.h"
 #include "fw_version.h"
 #include "ota_board.h"
+#include "ota_receiver.h"       /* transfer-active probe (reboot re-check) */
 #include "push_client.h"
 
 using namespace esp_panel::drivers;
@@ -26,6 +27,32 @@ using namespace esp_panel::board;
 /* The pushed epoch is the sole time source; this is only the TZ
  * rendering rule (DST-aware), used before any localtime()/mktime(). */
 static const char *TZ_PACIFIC = "PST8PDT,M3.2.0,M11.1.0";
+
+/* SYSTEM-tab soft reboot (escape hatch — the board lives in a case):
+ * the dashboard latched the 3 s hold under its guards and is showing
+ * the "Rebooting" notice; dwell so the 1 Hz coalesce timer renders it,
+ * then restart from loop() (the WDT feeder — never from an LVGL event
+ * callback). Same notice dwell as the OTA reboot path. */
+static const uint32_t SOFT_REBOOT_NOTICE_MS = 3UL * 1000UL;
+
+static void soft_reboot_pump(void)
+{
+    if (!dashboard_ui_take_reboot_request()) return;
+    /* Belt-and-braces: re-check both guards at the abort point itself, so
+     * the "no restart inside the pending/selfcheck window" property holds
+     * under ALL interleavings of flag raise and consume. A rejected abort
+     * just discards the request — the button can be re-held later. */
+    if (ota_receiver_progress(nullptr, nullptr) || ota_board_pending_verify()) {
+        Serial.println("[sys] soft reboot aborted - OTA guard re-check failed");
+        Serial.flush();
+        return;
+    }
+    Serial.println("[sys] soft reboot requested — restarting");
+    Serial.flush();
+    delay(SOFT_REBOOT_NOTICE_MS);
+    Serial.println("[sys] rebooting");
+    ESP.restart();
+}
 
 void setup()
 {
@@ -139,6 +166,7 @@ void loop()
 #ifndef DBG1_NO_WIFI
     push_client_tick();
 #endif
+    soft_reboot_pump();
     if ((++n % 50) == 0) {
         Serial.printf("[hb] alive t=%lu ms\n", (unsigned long)millis());
         Serial.flush();

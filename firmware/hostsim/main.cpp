@@ -200,6 +200,10 @@ int main(int argc, char **argv)
     pump_frames(10);
     dump_fb("hostsim/out_tab3.raw");
 
+    dashboard_ui_select_tab(2);
+    pump_frames(10);
+    dump_fb("hostsim/out_tab4.raw");
+
     SDL_Quit();
     printf("done\n");
     return 0;

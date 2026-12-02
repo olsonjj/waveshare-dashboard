@@ -2,24 +2,45 @@
  * dashboard_ui.cpp — v2 "Solar Ops" dashboard (800x480, dark theme):
  *   Tab 0 "SOLAR TELEMETRY" — power/yield cards + 96-bucket bar chart.
  *   Tab 1 "HISTORY"         — 30-day / 26-week views + summary cards.
+ *   Tab 2 "SYSTEM"          — on-screen service view (the board goes in
+ *                             a case): build identity, diagnostics, and
+ *                             the hold-3 s soft-reboot escape hatch.
  * Mock values fill the cards until the first push line; a 1 s timer
  * ticks the header clock (TZ set in main.cpp).
  */
 #include <time.h>
 #include "dashboard_ui.h"
 #include "ui_tokens.h"
-#include "fw_version.h"   /* generated build identity (tiny corner label) */
+#include "fw_version.h"   /* generated build identity (SYSTEM tab card) */
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 
-#ifdef ARDUINO
+#if defined(ARDUINO)
+#include <Arduino.h>             /* millis(), ESP heap getters, WiFi.RSSI */
 #include <esp_heap_caps.h>
+#include <esp_system.h>          /* esp_reset_reason() */
+#include <esp_timer.h>           /* 64-bit uptime (millis() wraps ~49.7 d) */
+#include <WiFi.h>
+#include "push_client.h"         /* link state / endpoint accessors */
+#include "ota_board.h"           /* pending-verify state (reboot guard) */
+#include "ota_receiver.h"        /* transfer-active probe (reboot guard) */
+#include "esp_lv_adapter_arduino.h"  /* bounded lock for the cross-task
+                                        reboot-request consume (same
+                                        pattern as the setters) */
 #endif
 
 using namespace ui;
+
+/* build wall-clock (pre-build generated, pre_build_version.py). Fallback
+ * covers a STALE header (generated before FW_BUILD_EPOCH existed and the
+ * hostsim runs without a pio build); a header missing entirely is now
+ * handled by the hostsim/build.sh stub, not here. */
+#ifndef FW_BUILD_EPOCH
+#define FW_BUILD_EPOCH (-1LL)
+#endif
 
 /* ------------------------------------------------------------------ */
 
@@ -158,6 +179,41 @@ static lv_obj_t *make_hist_icon(lv_obj_t *parent)
     return cv;
 }
 
+/* gear icon, 20x20 (SYSTEM tab) — rastered like the sun/history icons:
+ * the panel fonts carry no usable gear glyph. Ring body + 8 teeth +
+ * axle hole, same amber as the other tab icons. */
+static lv_obj_t *make_gear_icon(lv_obj_t *parent)
+{
+    static uint8_t buf[20 * 20 * 4];
+    lv_obj_t *cv = lv_canvas_create(parent);
+    lv_canvas_set_buffer(cv, buf, 20, 20, LV_IMG_CF_TRUE_COLOR_ALPHA);
+    lv_canvas_fill_bg(cv, lv_color_black(), LV_OPA_TRANSP);
+    lv_color_t c = solar_amber();
+    for (int y = 0; y < 20; y++) {
+        for (int x = 0; x < 20; x++) {
+            double dx = x - 9.5, dy = y - 9.5;
+            double d = sqrt(dx * dx + dy * dy);
+            bool on = false;
+            if (d < 2.2) {
+                on = false;                       /* axle hole      */
+            } else if (d <= 5.2) {
+                on = true;                        /* ring body      */
+            } else if (d <= 8.4) {
+                double ang = atan2(dy, dx);
+                int k = (int)lround(ang / (M_PI / 4));
+                double dev = fabs(ang - k * (M_PI / 4));
+                on = (dev < 0.30);                /* 8 teeth        */
+            }
+            if (on) {
+                lv_canvas_set_px_color(cv, x, y, c);
+                lv_canvas_set_px_opa(cv, x, y, LV_OPA_COVER);
+            }
+        }
+    }
+    lv_obj_clear_flag(cv, LV_OBJ_FLAG_CLICKABLE);
+    return cv;
+}
+
 /* Daily/Weekly toggle icons (12x12): canvas pixels cannot be restyled,
  * so they are re-rastered on state change. */
 static uint8_t s_mode_icon_buf[2][12 * 12 * 4];
@@ -209,8 +265,10 @@ static lv_obj_t *make_dash(lv_obj_t *parent, lv_color_t c, int line_w,
 /* ------------------------------------------------------------------ */
 /* module state & chart geometry                                       */
 /* ------------------------------------------------------------------ */
-static lv_obj_t *tab_btn[2];
-static lv_obj_t *tab_underline[2];
+static lv_obj_t *tab_btn[3];
+static lv_obj_t *tab_icon[3];    /* canvas icons — dimmed on inactive tabs */
+static lv_obj_t *tab_foot[3];    /* bottom strips — square the lower corners */
+static lv_obj_t *tab_underline[3];
 static lv_obj_t *s_power_val_lbl = nullptr;   /* kW value */
 static lv_obj_t *s_power_peak_lbl = nullptr;  /* peak row */
 static lv_obj_t *s_power_unit_lbl = nullptr;  /* kW unit; re-aligned each update */
@@ -224,7 +282,6 @@ static lv_obj_t *s_ota_title_lbl = nullptr;
 static lv_obj_t *s_ota_prog_lbl = nullptr;
 static lv_obj_t *s_ota_reconn_lbl = nullptr; /* Reconnecting line */
 static lv_obj_t *s_screen_blank = nullptr;   /* install-phase black cover */
-static lv_obj_t *s_fw_lbl = nullptr;         /* firmware identity, bottom-right */
 
 /* ---- coalesced update buffers ---------------------------------------
  * Full-refresh RGB mode makes every invalidation a full 800x480 re-render
@@ -251,9 +308,11 @@ static bool s_solar_ever_set, s_chart_ever_set;
 static void apply_chart(const float kwh[96]);
 static void apply_history(void);
 static void apply_solar(uint32_t, uint32_t, uint32_t, uint32_t, const char *);
+static void apply_system(void);
+static void cancel_hold(void);
 
-static lv_obj_t *tab_title[2];
-static lv_obj_t *panel_solar, *panel_history;
+static lv_obj_t *tab_title[3];
+static lv_obj_t *panel_solar, *panel_history, *panel_system;
 static lv_obj_t *clock_label;
 static int sel_tab = 0;
 
@@ -316,6 +375,30 @@ static lv_obj_t *s_hist_best_title_lbl;
 static lv_obj_t *s_hist_best_val_lbl, *s_hist_best_unit_lbl;
 static lv_obj_t *s_hist_best_date_lbl;
 
+/* ---- system tab (on-screen service / escape hatch) ----------------
+ * Values refresh from the 1 Hz coalesce timer while the tab is visible
+ * (text labels only); the soft reboot is a 3 s hold with a progress
+ * bar; the latch only raises a buffered flag — main.cpp (loop task,
+ * the WDT feeder) dwells on the "Rebooting" notice and restarts. */
+static constexpr uint32_t REBOOT_HOLD_MS = 3000;
+enum {
+    SYS_UPTIME = 0, SYS_RESET, SYS_HEAP, SYS_PSRAM,
+    SYS_RSSI, SYS_PUSH, SYS_SERVER, SYS_LINE_N
+};
+static lv_obj_t *s_sys_val[SYS_LINE_N];
+static lv_obj_t *s_sys_build_lbl;     /* "Updated/Built <date>" (BUILD IDENTITY card) */
+static lv_obj_t *s_reboot_btn, *s_reboot_lbl;
+static lv_obj_t *s_reboot_bar;        /* hold progress (hidden unless held) */
+static lv_obj_t *s_reboot_hint_lbl;   /* hold instruction or disable reason */
+static bool s_hold_active = false;
+static uint32_t s_hold_start_ms = 0;
+/* buffered soft-reboot request: s_pend_reboot_latch is set by the hold
+ * latch and applied by the coalesce timer (which then raises
+ * s_reboot_requested for main.cpp's loop to consume) */
+static bool s_pend_reboot_latch = false;
+static bool s_reboot_requested = false;
+static int s_view_applied = DASH_OTA_VIEW_OFF;   /* last applied ota view */
+
 /* Position the current-time line inside the current 15-min bucket's
  * 5-px bar (sweeps flush left→right across the 15 minutes). */
 static void update_now_line(void)
@@ -335,12 +418,34 @@ static void update_now_line(void)
 /* ------------------------------------------------------------------ */
 /* tabs                                                                */
 /* ------------------------------------------------------------------ */
+/* Folder-tab footprint: LVGL v8's radius style is uniform, so a
+ * chip-colored strip across the bottom rows squares the lower corners —
+ * both idle and active tabs read as tabs anchored to the tab row, not
+ * floating rounded buttons. Non-clickable; color tracked in select_tab. */
+static void tab_foot_create(lv_obj_t *btn, int idx, int w)
+{
+    lv_obj_t *foot = lv_obj_create(btn);
+    lv_obj_set_size(foot, w, 11);
+    lv_obj_set_pos(foot, 0, 44 - 11);
+    lv_obj_set_style_radius(foot, 0, 0);
+    lv_obj_set_style_bg_opa(foot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(foot, 0, 0);
+    lv_obj_set_style_pad_all(foot, 0, 0);
+    lv_obj_clear_flag(foot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    tab_foot[idx] = foot;
+}
+
 static void select_tab(int idx)
 {
     sel_tab = idx;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         bool on = (i == sel_tab);
-        lv_obj_set_style_bg_opa(tab_btn[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        /* idle tabs still read as tabs: a quiet slate chip, one step
+         * fainter than the active amber fill */
+        lv_obj_set_style_bg_color(tab_btn[i], on ? amber_tint() : tab_idle(), 0);
+        lv_obj_set_style_bg_opa(tab_btn[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(tab_foot[i], on ? amber_tint() : tab_idle(), 0);
+        lv_obj_set_style_img_opa(tab_icon[i], on ? LV_OPA_COVER : LV_OPA_40, 0);
         lv_obj_set_style_text_color(tab_title[i],
                                     on ? solar_amber() : text_dim(), 0);
         if (on) lv_obj_clear_flag(tab_underline[i], LV_OBJ_FLAG_HIDDEN);
@@ -351,6 +456,7 @@ static void select_tab(int idx)
     if (sel_tab == 0) {
         lv_obj_clear_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_system, LV_OBJ_FLAG_HIDDEN);
         if (s_solar_ever_set) {
             apply_solar(s_pend_solar.watts_now, s_pend_solar.wh_today,
                         s_pend_solar.watts_peak, s_pend_solar.wh_7day,
@@ -361,11 +467,17 @@ static void select_tab(int idx)
             apply_chart(s_pend_chart);
             s_pend_chart_pending = false;
         }
-    } else {
+    } else if (sel_tab == 1) {
         lv_obj_clear_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_system, LV_OBJ_FLAG_HIDDEN);
         apply_history();
         s_hist_pending = false;
+    } else {
+        lv_obj_clear_flag(panel_system, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_solar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(panel_history, LV_OBJ_FLAG_HIDDEN);
+        apply_system();               /* fresh diagnostics on entry */
     }
 }
 
@@ -412,6 +524,7 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_t *sun = make_sun_icon(b0);
     lv_obj_align(sun, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[0] = sun;
 
     lv_obj_t *t0 = lv_label_create(b0);
     tab_title[0] = t0;
@@ -425,6 +538,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_align(live, LV_ALIGN_RIGHT_MID, -10, 0);
 
     lv_obj_add_event_cb(b0, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+    tab_foot_create(b0, 0, 258);
 
     /* --- tab 1: HISTORY --- */
     lv_obj_t *b1 = lv_btn_create(header);
@@ -440,6 +554,7 @@ static void build_header(lv_obj_t *scr)
 
     lv_obj_t *hist_ico = make_hist_icon(b1);
     lv_obj_align(hist_ico, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[1] = hist_ico;
 
     lv_obj_t *t1 = lv_label_create(b1);
     tab_title[1] = t1;
@@ -449,6 +564,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_align_to(t1, hist_ico, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
 
     lv_obj_add_event_cb(b1, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+    tab_foot_create(b1, 1, 156);
 
     /* --- underlines (header children; hidden unless active) --- */
     lv_obj_t *ul0 = lv_obj_create(header);
@@ -472,23 +588,50 @@ static void build_header(lv_obj_t *scr)
     lv_obj_add_flag(ul1, LV_OBJ_FLAG_HIDDEN);
     tab_underline[1] = ul1;
 
-    /* --- right cluster: signal bars, clock --- */
-    static const uint8_t bar_h[3] = {6, 10, 14};
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *bar = lv_obj_create(header);
-        lv_obj_set_size(bar, 5, bar_h[i]);
-        lv_obj_set_pos(bar, 635 + i * 9, 34 - bar_h[i]);   /* bottom-aligned */
-        lv_obj_set_style_pad_all(bar, 0, 0);
-        lv_obj_set_style_bg_color(bar, green(), 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(bar, 1, 0);
-        lv_obj_set_style_border_width(bar, 0, 0);
-        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    }
+    /* --- tab 2: SYSTEM --- */
+    lv_obj_t *b2 = lv_btn_create(header);
+    tab_btn[2] = b2;
+    lv_obj_set_size(b2, 118, 44);
+    lv_obj_set_pos(b2, 444, 4);
+    lv_obj_set_style_radius(b2, 10, 0);
+    lv_obj_set_style_bg_color(b2, amber_tint(), 0);
+    lv_obj_set_style_bg_opa(b2, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(b2, 0, 0);
+    lv_obj_set_style_border_width(b2, 0, 0);
+    lv_obj_set_style_pad_all(b2, 0, 0);
+
+    lv_obj_t *gear = make_gear_icon(b2);
+    lv_obj_align(gear, LV_ALIGN_LEFT_MID, 12, 0);
+    tab_icon[2] = gear;
+
+    lv_obj_t *t2 = lv_label_create(b2);
+    tab_title[2] = t2;
+    lv_label_set_text(t2, "SYSTEM");
+    lv_obj_set_style_text_font(t2, font(FONT_TITLE), 0);
+    lv_obj_set_style_text_color(t2, text_dim(), 0);
+    lv_obj_align_to(t2, gear, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
+
+    lv_obj_add_event_cb(b2, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)2);
+    tab_foot_create(b2, 2, 118);
+
+    lv_obj_t *ul2 = lv_obj_create(header);
+    lv_obj_set_size(ul2, 118, 3);
+    lv_obj_set_pos(ul2, 444, 49);
+    lv_obj_set_style_bg_color(ul2, solar_amber(), 0);
+    lv_obj_set_style_bg_opa(ul2, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(ul2, 0, 0);
+    lv_obj_set_style_border_width(ul2, 0, 0);
+    lv_obj_clear_flag(ul2, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ul2, LV_OBJ_FLAG_HIDDEN);
+    tab_underline[2] = ul2;
+
+    /* --- right cluster: clock --- */
 
     s_link_pill = make_pill(header, "NETWORK LOST", color_alert(), opa_tint_14,
                             true, danger_tint(), FONT_BODY);
-    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);  /* left of the signal bars */
+    /* placement provisional: re-pinned onto the screen (bottom banner)
+     * in dashboard_ui_init — the SYSTEM tab collides with this spot */
+    lv_obj_align(s_link_pill, LV_ALIGN_RIGHT_MID, -170, 0);
     lv_obj_add_flag(s_link_pill, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *clk = lv_obj_create(header);
@@ -508,10 +651,10 @@ static void build_header(lv_obj_t *scr)
 /* ------------------------------------------------------------------ */
 /* solar tab                                                           */
 /* ------------------------------------------------------------------ */
-static void card_accent(lv_obj_t *card, lv_color_t c)
+static void card_accent(lv_obj_t *card, lv_color_t c, int h = 106)
 {
     lv_obj_t *a = lv_obj_create(card);
-    lv_obj_set_size(a, 4, 106);
+    lv_obj_set_size(a, 4, h);
     lv_obj_align(a, LV_ALIGN_LEFT_MID, 2, 0);
     lv_obj_set_style_bg_color(a, c, 0);
     lv_obj_set_style_bg_opa(a, LV_OPA_COVER, 0);
@@ -1060,6 +1203,294 @@ static void build_history_chart_card(lv_obj_t *parent)
 }
 
 /* ------------------------------------------------------------------ */
+/* system tab (service / escape hatch)                                 */
+/* ------------------------------------------------------------------ */
+
+/* Millisecond tick for the hold progress (wrap-safe: unsigned delta). */
+static uint32_t ui_ms(void)
+{
+#if defined(ARDUINO)
+    return millis();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u +
+                      (uint32_t)(ts.tv_nsec / 1000000u));
+#endif
+}
+
+/* Human-readable esp_reset_reason() (SYSTEM tab's LAST RESET line). */
+#if defined(ARDUINO)
+static const char *reset_reason_text(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:   return "Power-on";
+    case ESP_RST_EXT:       return "External pin";
+    case ESP_RST_SW:        return "Software reboot";
+    case ESP_RST_PANIC:     return "Panic";
+    case ESP_RST_INT_WDT:   return "Interrupt WDT";
+    case ESP_RST_TASK_WDT:  return "Task WDT";
+    case ESP_RST_WDT:       return "Other WDT";
+    case ESP_RST_BROWNOUT:  return "Brownout";
+    case ESP_RST_DEEPSLEEP: return "Deep-sleep wake";
+    case ESP_RST_SDIO:      return "SDIO reset";
+    case ESP_RST_USB:       return "USB reset";
+    case ESP_RST_JTAG:      return "JTAG reset";
+    default:                return "Unknown";
+    }
+}
+#endif
+
+/* Soft-reboot guard. The button stays disabled (greyed + a short
+ * textual reason) while:
+ *   a) this boot is still a pending-verify image whose selfcheck has
+ *      not yet cleared — a manual restart inside the window falsely
+ *      rolls a good image back, or
+ *   b) an OTA transfer/view is active (receiver busy, DASH_OTA_VIEW_*). */
+static bool sys_reboot_allowed(char *reason, size_t rlen)
+{
+#if !defined(ARDUINO)
+    (void)reason;
+    (void)rlen;
+    return true;                       /* hostsim: no data layer */
+#else
+    if (ota_board_pending_verify()) {
+        snprintf(reason, rlen, "Self-check pending - reboot disabled");
+        return false;
+    }
+    if (ota_receiver_progress(nullptr, nullptr)) {
+        snprintf(reason, rlen, "OTA transfer in progress");
+        return false;
+    }
+    if (s_view_applied != DASH_OTA_VIEW_OFF) {
+        snprintf(reason, rlen, "OTA view active");
+        return false;
+    }
+    return true;
+#endif
+}
+
+/* Abort the hold: the progress resets (only a full 3 s without release
+ * latches the request). */
+static void cancel_hold(void)
+{
+    s_hold_active = false;
+    lv_bar_set_value(s_reboot_bar, 0, LV_ANIM_OFF);
+    lv_obj_add_flag(s_reboot_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void reboot_cb(lv_event_t *e)
+{
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED: {
+        char reason[48];
+        if (!sys_reboot_allowed(reason, sizeof(reason))) return;
+        s_hold_active = true;
+        s_hold_start_ms = ui_ms();
+        lv_bar_set_value(s_reboot_bar, 0, LV_ANIM_OFF);
+        lv_obj_clear_flag(s_reboot_bar, LV_OBJ_FLAG_HIDDEN);
+        break;
+    }
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+        if (s_hold_active) cancel_hold();   /* early release: abort */
+        break;
+    default:
+        break;
+    }
+}
+
+/* Hold progress tick. Reaching 3 s LATCHES the request — the callback
+ * only sets the buffered flag; the coalesce timer flips the update
+ * view to DASH_OTA_VIEW_REBOOT and main.cpp (loop task, the WDT
+ * feeder) performs esp_restart(). Never a restart from this callback. */
+static void hold_timer_cb(lv_timer_t *)
+{
+    if (!s_hold_active) return;
+    char reason[48];
+    /* guards can flip mid-hold (pending-verify just validated, an OTA
+     * offer arrived) — abort the armed hold if so */
+    if (!sys_reboot_allowed(reason, sizeof(reason))) {
+        cancel_hold();
+        return;
+    }
+    uint32_t held = ui_ms() - s_hold_start_ms;
+    int pct = (int)(held * 100UL / REBOOT_HOLD_MS);
+    if (pct > 100) pct = 100;
+    lv_bar_set_value(s_reboot_bar, pct, LV_ANIM_OFF);
+    if (held >= REBOOT_HOLD_MS) {
+        s_hold_active = false;
+        lv_obj_add_flag(s_reboot_bar, LV_OBJ_FLAG_HIDDEN);
+        s_pend_reboot_latch = true;    /* applied by the coalesce timer */
+    }
+}
+
+/* Diagnostics refresh: text labels only (full-refresh RGB pattern),
+ * driven by the 1 Hz coalesce timer while the tab is visible + once
+ * more on tab entry. */
+static void apply_system(void)
+{
+    if (!s_sys_val[0]) return;   /* init not run yet */
+
+    char buf[56];
+#if defined(ARDUINO)
+    /* esp_timer, not millis(): the 64-bit µs counter must survive an
+     * always-on past millis()' 49.7-day wrap — the whole point of a
+     * service screen's uptime line. */
+    uint64_t up_s = (uint64_t)(esp_timer_get_time() / 1000000LL);
+#else
+    uint64_t up_s = (uint64_t)(ui_ms() / 1000UL);
+#endif
+    snprintf(buf, sizeof(buf), "%llud %lluh %llum",
+             (unsigned long long)(up_s / 86400ULL),
+             (unsigned long long)((up_s % 86400ULL) / 3600ULL),
+             (unsigned long long)((up_s % 3600ULL) / 60ULL));
+    lv_label_set_text(s_sys_val[SYS_UPTIME], buf);
+
+    char reason[48];
+    bool allowed = sys_reboot_allowed(reason, sizeof(reason));
+    if (!allowed && s_hold_active) cancel_hold();   /* guard flipped */
+
+    /* install/build wall clock: true commit time for OTA installs (NVS
+     * stamp keyed to this build's identity); a manual flash has no
+     * on-board record, so it falls back to the build epoch */
+    const char *prefix;
+    time_t stamp_t = 0;
+#if defined(ARDUINO)
+    if (ota_board_installed_at(&stamp_t)) {
+        prefix = "Updated";
+    } else
+#endif
+    {
+        stamp_t = (time_t)FW_BUILD_EPOCH;
+        prefix = "Built";
+    }
+    if (stamp_t > 0) {
+        char tbuf[32];
+        struct tm tmbuf;
+        localtime_r(&stamp_t, &tmbuf);
+        strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &tmbuf);
+        snprintf(buf, sizeof(buf), "%s %s", prefix, tbuf);
+    } else {
+        snprintf(buf, sizeof(buf), "--");
+    }
+    lv_label_set_text(s_sys_build_lbl, buf);
+
+#if defined(ARDUINO)
+    lv_label_set_text(s_sys_val[SYS_RESET],
+                      reset_reason_text(esp_reset_reason()));
+    snprintf(buf, sizeof(buf), "%u kB free, %u kB max block",
+             (unsigned)(ESP.getFreeHeap() / 1024U),
+             (unsigned)(ESP.getMaxAllocHeap() / 1024U));
+    lv_label_set_text(s_sys_val[SYS_HEAP], buf);
+    if (ESP.getFreePsram() == 0 && ESP.getMaxAllocPsram() == 0)
+        snprintf(buf, sizeof(buf), "none");
+    else
+        snprintf(buf, sizeof(buf), "%u kB free, %u kB max block",
+                 (unsigned)(ESP.getFreePsram() / 1024U),
+                 (unsigned)(ESP.getMaxAllocPsram() / 1024U));
+    lv_label_set_text(s_sys_val[SYS_PSRAM], buf);
+    snprintf(buf, sizeof(buf), "%ld dBm", (long)WiFi.RSSI());
+    lv_label_set_text(s_sys_val[SYS_RSSI], buf);
+    if (push_client_linked())
+        snprintf(buf, sizeof(buf), "UP - last line %lus ago",
+                 (unsigned long)push_client_last_line_age_s());
+    else
+        snprintf(buf, sizeof(buf), "DOWN");
+    lv_label_set_text(s_sys_val[SYS_PUSH], buf);
+    push_client_endpoint(buf, sizeof(buf));
+    if (buf[0] == '\0') snprintf(buf, sizeof(buf), "-");
+    lv_label_set_text(s_sys_val[SYS_SERVER], buf);
+#else
+    /* hostsim: no data layer / ESP APIs — placeholders */
+    lv_label_set_text(s_sys_val[SYS_RESET], "--");
+    lv_label_set_text(s_sys_val[SYS_HEAP], "--");
+    lv_label_set_text(s_sys_val[SYS_PSRAM], "--");
+    lv_label_set_text(s_sys_val[SYS_RSSI], "--");
+    lv_label_set_text(s_sys_val[SYS_PUSH], "--");
+    lv_label_set_text(s_sys_val[SYS_SERVER], "--");
+#endif
+
+    /* reboot button styling + hint/reason line */
+    lv_obj_set_style_bg_color(s_reboot_btn, allowed ? danger_tint()
+                                                    : amber_tint(), 0);
+    lv_obj_set_style_bg_opa(s_reboot_btn, allowed ? LV_OPA_COVER
+                                                  : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(s_reboot_btn, allowed ? danger()
+                                                        : border(), 0);
+    lv_obj_set_style_text_color(s_reboot_lbl, allowed ? text()
+                                                      : text_dim(), 0);
+    if (allowed)
+        lv_label_set_text(s_reboot_hint_lbl, "Hold 3 s to reboot");
+    else
+        lv_label_set_text(s_reboot_hint_lbl, reason);
+}
+
+static void build_system_panel(lv_obj_t *parent)
+{
+    /* build identity card (prominent) */
+    lv_obj_t *card = make_panel(parent, 776, 110);
+    lv_obj_set_pos(card, 12, 10);
+    card_accent(card, solar_amber());
+    make_label(card, "BUILD IDENTITY", FONT_BODY, text_dim(), 20, 10);
+    make_label(card, FW_VERSION_IDENT, FONT_STAT, solar_amber(), 20, 44);
+    s_sys_build_lbl = make_label(card, "--", FONT_BODY, text_dim(), 0, 0);
+    lv_obj_align(s_sys_build_lbl, LV_ALIGN_TOP_RIGHT, -20, 58);
+
+    /* diagnostics card */
+    lv_obj_t *diag = make_panel(parent, 776, 284);
+    lv_obj_set_pos(diag, 12, 132);
+    card_accent(diag, color_yield(), 280);   /* default 106 fits the small cards */
+    make_label(diag, "DIAGNOSTICS", FONT_TITLE, text(), 18, 10);
+
+    static const char *const LBL[SYS_LINE_N] = {
+        "UPTIME", "LAST RESET", "HEAP", "PSRAM",
+        "WIFI RSSI", "PUSH LINK", "SERVER",
+    };
+    for (int i = 0; i < SYS_LINE_N; i++) {
+        make_label(diag, LBL[i], FONT_BODY, text_faint(), 20, 44 + i * 30);
+        s_sys_val[i] = make_label(diag, "--", FONT_BODY, text(),
+                                  170, 44 + i * 30);
+    }
+
+    /* soft-reboot button + hold progress (right side) */
+    s_reboot_btn = lv_btn_create(diag);
+    lv_obj_set_size(s_reboot_btn, 200, 54);
+    lv_obj_set_pos(s_reboot_btn, 556, 44);
+    lv_obj_set_style_radius(s_reboot_btn, radius_ctrl, 0);
+    lv_obj_set_style_shadow_width(s_reboot_btn, 0, 0);
+    lv_obj_set_style_pad_all(s_reboot_btn, 0, 0);
+    s_reboot_lbl = lv_label_create(s_reboot_btn);
+    lv_label_set_text(s_reboot_lbl, "REBOOT");
+    lv_obj_set_style_text_font(s_reboot_lbl, font(FONT_TITLE), 0);
+    lv_obj_center(s_reboot_lbl);
+    /* press-and-hold semantics: the three codes explicitly, matching
+     * the repo's specific-code event_cb pattern */
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_RELEASED, nullptr);
+    lv_obj_add_event_cb(s_reboot_btn, reboot_cb, LV_EVENT_PRESS_LOST, nullptr);
+
+    s_reboot_bar = lv_bar_create(diag);
+    lv_obj_set_size(s_reboot_bar, 200, 10);
+    lv_obj_set_pos(s_reboot_bar, 556, 106);
+    lv_bar_set_range(s_reboot_bar, 0, 100);
+    lv_bar_set_value(s_reboot_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_reboot_bar, border(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_reboot_bar, LV_OPA_40, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_reboot_bar, solar_amber(), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_reboot_bar, 2, 0);
+    lv_obj_add_flag(s_reboot_bar, LV_OBJ_FLAG_HIDDEN);
+
+    s_reboot_hint_lbl = lv_label_create(diag);
+    lv_label_set_text(s_reboot_hint_lbl, "Hold 3 s to reboot");
+    lv_obj_set_style_text_font(s_reboot_hint_lbl, font(FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_reboot_hint_lbl, text_dim(), 0);
+    lv_obj_set_width(s_reboot_hint_lbl, 200);
+    lv_label_set_long_mode(s_reboot_hint_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_reboot_hint_lbl, 556, 124);
+}
+
+/* ------------------------------------------------------------------ */
 /* clock + entry points                                                */
 /* ------------------------------------------------------------------ */
 static void apply_solar(uint32_t watts_now, uint32_t wh_today,
@@ -1119,6 +1550,21 @@ static void coalesce_timer_cb(lv_timer_t *)
         apply_history();
         s_hist_pending = false;
     }
+    if (sel_tab == 2) {
+        apply_system();          /* diagnostics + reboot guard at 1 Hz */
+    }
+    bool latch_applied = false;
+    if (s_pend_reboot_latch) {
+        /* SYSTEM tab soft reboot latched: flip to the existing
+         * "Rebooting" notice through the normal ota-view path below; the
+         * flag for main.cpp's loop is raised only after the view applies */
+        s_pend_reboot_latch = false;
+        s_pend_ota.pending = true;
+        s_pend_ota.state = DASH_OTA_VIEW_REBOOT;
+        s_pend_ota.pct = 100;
+        s_pend_ota.fw[0] = '\0';
+        latch_applied = true;
+    }
     if (s_pend_link.pending) {
         if (s_link_pill) {
             if (s_pend_link.up)
@@ -1133,6 +1579,7 @@ static void coalesce_timer_cb(lv_timer_t *)
     }
     if (s_pend_ota.pending) {
         if (s_ota_view) {
+            s_view_applied = s_pend_ota.state;
             if (s_pend_ota.state == DASH_OTA_VIEW_OFF) {
                 lv_obj_add_flag(s_ota_view, LV_OBJ_FLAG_HIDDEN);
             } else {
@@ -1170,6 +1617,7 @@ static void coalesce_timer_cb(lv_timer_t *)
             }
         }
         s_pend_ota.pending = false;
+        if (latch_applied) s_reboot_requested = true;   /* main loop polls */
     }
 }
 
@@ -1207,10 +1655,22 @@ void dashboard_ui_init(void)
     build_history_summary_cards(panel_history);
     build_history_chart_card(panel_history);
 
-    /* firmware identity, bottom-right (spec-ota "Firmware identity on
-     * screen"); created before the update view so the view covers it */
-    s_fw_lbl = make_label(scr, FW_VERSION_IDENT, FONT_SMALL, text_faint(), 0, 0);
-    lv_obj_align(s_fw_lbl, LV_ALIGN_BOTTOM_RIGHT, -8, -4);
+    panel_system = lv_obj_create(scr);
+    lv_obj_set_size(panel_system, 800, 428);
+    lv_obj_set_pos(panel_system, 0, 52);
+    lv_obj_set_style_bg_opa(panel_system, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(panel_system, 0, 0);
+    lv_obj_set_style_pad_all(panel_system, 0, 0);
+    lv_obj_clear_flag(panel_system, LV_OBJ_FLAG_SCROLLABLE);
+    build_system_panel(panel_system);
+
+    /* NETWORK LOST pill: promoted out of the header — the SYSTEM tab
+     * (x=444..562) would collide with its old right-anchored header spot.
+     * It re-pins as a bottom-center banner: screen-level alarm, over the
+     * card borders only (created before the ota view/blank layers, which
+     * still cover it). The header keeps its look for both other tabs. */
+    lv_obj_set_parent(s_link_pill, scr);
+    lv_obj_align(s_link_pill, LV_ALIGN_BOTTOM_MID, 0, -6);
 
     /* --- full-screen "Updating Firmware" view (spec-ota "Board UI"):
      * static content behind the transfer; applied by the 1 Hz timer --- */
@@ -1250,12 +1710,13 @@ void dashboard_ui_init(void)
 
     select_tab(0);
     lv_timer_create(coalesce_timer_cb, 1000, NULL);
+    lv_timer_create(hold_timer_cb, 100, NULL);   /* SYSTEM hold progress */
 }
 
 /* used by the host simulator */
 void dashboard_ui_select_tab(int idx)
 {
-    if (idx == 0 || idx == 1) select_tab(idx);
+    if (idx >= 0 && idx <= 2) select_tab(idx);
 }
 
 /* host simulator / tests; the device's toggle buttons drive it */
@@ -1299,6 +1760,26 @@ void dashboard_ui_set_screen_blank(bool blank)
         lv_obj_clear_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
     else
         lv_obj_add_flag(s_screen_blank, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* main.cpp (loop task) polls: consume the latched SYSTEM-tab soft
+ * reboot. By now the coalesce timer has already applied the
+ * "Rebooting" notice (the flag was raised right after the view apply).
+ * Cross-task: bounded lock like the setters; on lock failure the flag
+ * stays set and the next loop tick retries. */
+bool dashboard_ui_take_reboot_request(void)
+{
+    bool r = false;
+#if defined(ARDUINO)
+    if (esp_lv_adapter_lock(pdMS_TO_TICKS(250)) != ESP_OK)
+        return false;              /* retry on the next loop tick */
+#endif
+    r = s_reboot_requested;
+    s_reboot_requested = false;
+#if defined(ARDUINO)
+    esp_lv_adapter_unlock();
+#endif
+    return r;
 }
 
 /* Public setter: buffers only, applied by the 1 Hz coalesce timer. */
