@@ -1,0 +1,13 @@
+# Mirror the arduino-esp32 (3.3.12, the framework shipped by
+# espressif32@8.0.0) sdkconfig options that select which code paths of
+# the esp_lcd RGB driver get compiled into the prebuilt libesp_lcd.a.
+# Deviating here would produce a driver binary that disagrees with the
+# firmware's runtime expectations (patches/README.md).
+
+# Target the board's chip: the shipped lib is built for esp32s3 only.
+CONFIG_IDF_TARGET="esp32s3"
+
+# The buggy path the fix touches: DMA restarts inside the VSYNC handler.
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=n
+CONFIG_LCD_ENABLE_DEBUG_LOG=n
