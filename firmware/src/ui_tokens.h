@@ -32,7 +32,7 @@ inline lv_color_t text_faint(void)      { return lv_color_hex(0x5C6B7F); }  /* a
 
 inline lv_color_t solar_amber(void)     { return lv_color_hex(0xF5A623); }  /* sun / power          */
 inline lv_color_t amber_tint(void)      { return lv_color_hex(0x271C08); }  /* amber-tinted fill    */
-inline lv_color_t tab_idle(void)        { return lv_color_hex(0x161E29); }  /* inactive tab chip    */
+inline lv_color_t tab_idle(void)        { return lv_color_hex(0x121926); }  /* inactive tab chip    */
 inline lv_color_t green(void)           { return lv_color_hex(0x34D399); }  /* ok / yield           */
 inline lv_color_t green_tint(void)      { return lv_color_hex(0x0F2A20); }  /* green-tinted fill    */
 inline lv_color_t yellow(void)          { return lv_color_hex(0xFACC15); }  /* gradient bar end     */

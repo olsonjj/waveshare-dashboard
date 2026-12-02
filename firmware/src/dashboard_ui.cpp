@@ -258,6 +258,7 @@ static lv_obj_t *make_dash(lv_obj_t *parent, lv_color_t c, int line_w,
 /* ------------------------------------------------------------------ */
 static lv_obj_t *tab_btn[3];
 static lv_obj_t *tab_icon[3];    /* canvas icons — dimmed on inactive tabs */
+static lv_obj_t *tab_foot[3];    /* bottom strips — square the lower corners */
 static lv_obj_t *tab_underline[3];
 static lv_obj_t *s_power_val_lbl = nullptr;   /* kW value */
 static lv_obj_t *s_power_peak_lbl = nullptr;  /* peak row */
@@ -407,17 +408,33 @@ static void update_now_line(void)
 /* ------------------------------------------------------------------ */
 /* tabs                                                                */
 /* ------------------------------------------------------------------ */
+/* Folder-tab footprint: LVGL v8's radius style is uniform, so a
+ * chip-colored strip across the bottom rows squares the lower corners —
+ * both idle and active tabs read as tabs anchored to the tab row, not
+ * floating rounded buttons. Non-clickable; color tracked in select_tab. */
+static void tab_foot_create(lv_obj_t *btn, int idx, int w)
+{
+    lv_obj_t *foot = lv_obj_create(btn);
+    lv_obj_set_size(foot, w, 11);
+    lv_obj_set_pos(foot, 0, 44 - 11);
+    lv_obj_set_style_radius(foot, 0, 0);
+    lv_obj_set_style_bg_opa(foot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(foot, 0, 0);
+    lv_obj_set_style_pad_all(foot, 0, 0);
+    lv_obj_clear_flag(foot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    tab_foot[idx] = foot;
+}
+
 static void select_tab(int idx)
 {
     sel_tab = idx;
     for (int i = 0; i < 3; i++) {
         bool on = (i == sel_tab);
-        /* idle tabs still read as tabs: a quiet slate chip + hairline
-         * border, one step fainter than the active amber fill */
+        /* idle tabs still read as tabs: a quiet slate chip, one step
+         * fainter than the active amber fill */
         lv_obj_set_style_bg_color(tab_btn[i], on ? amber_tint() : tab_idle(), 0);
         lv_obj_set_style_bg_opa(tab_btn[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(tab_btn[i], border(), 0);
-        lv_obj_set_style_border_width(tab_btn[i], on ? 0 : 1, 0);
+        lv_obj_set_style_bg_color(tab_foot[i], on ? amber_tint() : tab_idle(), 0);
         lv_obj_set_style_img_opa(tab_icon[i], on ? LV_OPA_COVER : LV_OPA_40, 0);
         lv_obj_set_style_text_color(tab_title[i],
                                     on ? solar_amber() : text_dim(), 0);
@@ -511,6 +528,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_align(live, LV_ALIGN_RIGHT_MID, -10, 0);
 
     lv_obj_add_event_cb(b0, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+    tab_foot_create(b0, 0, 258);
 
     /* --- tab 1: HISTORY --- */
     lv_obj_t *b1 = lv_btn_create(header);
@@ -536,6 +554,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_align_to(t1, hist_ico, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
 
     lv_obj_add_event_cb(b1, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+    tab_foot_create(b1, 1, 156);
 
     /* --- underlines (header children; hidden unless active) --- */
     lv_obj_t *ul0 = lv_obj_create(header);
@@ -583,6 +602,7 @@ static void build_header(lv_obj_t *scr)
     lv_obj_align_to(t2, gear, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
 
     lv_obj_add_event_cb(b2, tab_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)2);
+    tab_foot_create(b2, 2, 118);
 
     lv_obj_t *ul2 = lv_obj_create(header);
     lv_obj_set_size(ul2, 118, 3);
