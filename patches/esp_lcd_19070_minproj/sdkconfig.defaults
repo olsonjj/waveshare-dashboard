@@ -7,6 +7,12 @@
 # Target the board's chip: the shipped lib is built for esp32s3 only.
 CONFIG_IDF_TARGET="esp32s3"
 
+# Mirror the shipped lib's codegen posture (package sdkconfig:965/968):
+# the arduino prebuild compiles -Os with assertions enabled; matching it
+# keeps a rebuild directly comparable to the shipped driver.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE=y
+
 # The buggy path the fix touches: DMA restarts inside the VSYNC handler.
 CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
 CONFIG_LCD_RGB_ISR_IRAM_SAFE=n

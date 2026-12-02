@@ -54,8 +54,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     # The esp_lcd stage adds two full IDF builds in docker (image pull
-    # + ~2x compile) on top of the ~20-min firmware build.
-    timeout-minutes: 45
+    # + ~2x compile, ~3GB image) on top of the ~20-min firmware build.
+    # 60 is an unproven-on-runner cap: validate with a workflow_dispatch
+    # run BEFORE tagging, and tighten it if the observed run leaves a
+    # wide margin.
+    timeout-minutes: 60
     steps:
       # The tagged commit itself (github.ref = refs/tags/<tag> on a tag
       # push). fetch-depth 1 is enough: the short-sha assertion below is
@@ -202,7 +205,9 @@ jobs:
             exit 1
           fi
           before="$(sha256sum "$lib" | cut -d' ' -f1)"
-          # Build output stays in /tmp: the tree was asserted clean above.
+          # Build output stays in /tmp (the tree is asserted clean on tag
+          # runs; a fresh checkout is clean regardless of trigger). The
+          # swap is explicit here, not the script's --swap.
           bash patches/build_patched_esp_lcd.sh -o /tmp/esp_lcd_build
           cp -p "$lib" "$lib.stock_ci"
           cp -p /tmp/esp_lcd_build/libesp_lcd.a.patched "$lib"

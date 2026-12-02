@@ -31,7 +31,8 @@ exact same path:
 - `esp_lcd_19070_minproj/` — minimal `esp32s3` IDF project that pulls in
   `esp_lcd` (`REQUIRES esp_lcd` in `main/`); its `sdkconfig.defaults`
   mirrors the Arduino SDK: `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y`,
-  `CONFIG_LCD_RGB_ISR_IRAM_SAFE=n`, `CONFIG_LCD_ENABLE_DEBUG_LOG=n`.
+  `CONFIG_LCD_RGB_ISR_IRAM_SAFE=n`, `CONFIG_LCD_ENABLE_DEBUG_LOG=n`,
+  plus the shipped lib's codegen posture (`-Os`, assertions on).
 - `build_patched_esp_lcd.sh` — plain bash + docker CLI. Pulls
   `espressif/idf:v5.5.5`, builds the minproj against the **stock** IDF
   tree (`libesp_lcd.a.stock`), dry-runs + applies `esp_lcd_19070.patch`

@@ -44,7 +44,7 @@ usage() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o)    OUT_DIR="$2"; shift 2 ;;
+    -o)    OUT_DIR="${2:-}"; [ -n "$OUT_DIR" ] || usage 2; shift 2 ;;
     --swap) DO_SWAP=1; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1 (see $0 --help)" >&2; exit 2 ;;
@@ -99,11 +99,22 @@ docker run --rm \
 
     echo "== apply patch to $IDF_PATH =="
     cd "$IDF_PATH"
-    patch -p1 --forward --dry-run < /repo/patches/esp_lcd_19070.patch || {
+    patch_log="$(mktemp)"
+    if ! patch -p1 --batch --dry-run < /repo/patches/esp_lcd_19070.patch >"$patch_log" 2>&1; then
+      cat "$patch_log" >&2
       echo "patch dry-run failed — patch no longer applies to this IDF tree" >&2
       exit 1
-    }
-    patch -p1 --forward < /repo/patches/esp_lcd_19070.patch || {
+    fi
+    # GNU patch exits 0 while *skipping* an already-applied (reversed)
+    # hunk — which here would mean the image already ships the fix — so
+    # catch it explicitly instead of depending only on the
+    # stock-vs-patched byte assert below.
+    if grep -q "Reversed (or previously applied)" "$patch_log"; then
+      cat "$patch_log" >&2
+      echo "patch skipped as previously applied — check whether this espressif/idf image already contains the #19070 fix" >&2
+      exit 1
+    fi
+    patch -p1 --batch < /repo/patches/esp_lcd_19070.patch || {
       echo "patch application failed (exit $?)" >&2
       exit 1
     }
