@@ -51,3 +51,10 @@ void ota_board_transfer_tick(void);
  * notice + ESP.restart run here, after the done status has gone out).
  */
 void ota_board_reboot_pump(void);
+
+/**
+ * True while this boot is still a pending-verify image (its selfcheck
+ * has not yet cleared the marker). The SYSTEM tab's soft-reboot guard:
+ * a manual restart inside that window falsely rolls a good image back.
+ */
+bool ota_board_pending_verify(void);

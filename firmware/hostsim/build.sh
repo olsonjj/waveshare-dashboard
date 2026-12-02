@@ -40,4 +40,5 @@ if [ "${1:-}" = "snap" ]; then
     python3 hostsim/raw2png.py hostsim/out_tab1.raw hostsim/out_tab1.png
     python3 hostsim/raw2png.py hostsim/out_tab2.raw hostsim/out_tab2.png
     python3 hostsim/raw2png.py hostsim/out_tab3.raw hostsim/out_tab3.png
+    python3 hostsim/raw2png.py hostsim/out_tab4.raw hostsim/out_tab4.png
 fi

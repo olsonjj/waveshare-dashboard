@@ -65,4 +65,12 @@ void dashboard_ui_set_ota_view(int state, uint8_t pct, const char* fw);
  *  is about to block through the dark minute) — under the adapter lock. */
 void dashboard_ui_set_screen_blank(bool blank);
 
+/** Poll-and-consume the SYSTEM tab's soft-reboot request: true once the
+ *  on-screen 3 s hold has latched (a single call flips it back to
+ *  false). The dashboard shows the DASH_OTA_VIEW_REBOOT "Rebooting"
+ *  notice via its coalesce timer before/at the moment this returns
+ *  true; the CALLER owns the reboot: log, dwell, esp_restart() from
+ *  loop() (the WDT feeder — never from an LVGL event callback). */
+bool dashboard_ui_take_reboot_request(void);
+
 #endif // DASHBOARD_UI_H

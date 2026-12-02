@@ -452,3 +452,25 @@ void push_client_tick(void)
     /* reboot flag from the receiver's seam, after the done status went out */
     ota_board_reboot_pump();
 }
+
+/* ---------- link diagnostics accessors (SYSTEM tab) ---------- */
+
+bool push_client_linked(void)
+{
+    return state == LINKED;
+}
+
+uint32_t push_client_last_line_age_s(void)
+{
+    if (last_line_ms == 0) return 0xFFFFu;   /* no line yet this boot */
+    return (millis() - last_line_ms) / 1000UL;
+}
+
+void push_client_endpoint(char *out, size_t out_len)
+{
+    if (out == nullptr || out_len == 0) return;
+    out[0] = '\0';
+    if (state != LINKED) return;
+    snprintf(out, out_len, "%s:%u",
+             sock.remoteIP().toString().c_str(), (unsigned)PUSH_SERVER_PORT);
+}

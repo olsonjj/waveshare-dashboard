@@ -494,3 +494,8 @@ void ota_board_reboot_pump(void)
     Serial.println("[ota] rebooting into the new image");
     ESP.restart();
 }
+
+bool ota_board_pending_verify(void)
+{
+    return s_pending_verify;
+}

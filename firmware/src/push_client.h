@@ -6,6 +6,9 @@
  */
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 /** Wire up Wi-Fi listeners (radio-quiet connect profile). Non-blocking. */
 void push_client_init(void);
 
@@ -14,3 +17,16 @@ void push_client_init(void);
  * non-blocking (millisecond-scale socket reads only).
  */
 void push_client_tick(void);
+
+/* ---------- read-only link diagnostics (SYSTEM tab) ---------- */
+
+/** True while the push socket is linked (reading the 1 s stream). */
+bool push_client_linked(void);
+
+/** Seconds since the last complete push line; 0xFFFF when no line has
+ *  arrived yet this boot. */
+uint32_t push_client_last_line_age_s(void);
+
+/** "<remote-ip>:<port>" of the actually-connected push socket into
+ *  out (NUL-terminated; "" when not linked). out_len-truncated. */
+void push_client_endpoint(char *out, size_t out_len);
