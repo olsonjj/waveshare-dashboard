@@ -198,21 +198,20 @@ jobs:
       - name: "Rebuild the esp_lcd driver with the #19070 fix and swap it in"
         run: |
           set -euo pipefail
-          lib="$HOME/.platformio/packages/framework-arduinoespressif32-esp32s3-libs/lib/libesp_lcd.a"
-          if [ ! -f "$lib" ]; then
-            echo "FATAL: $lib is missing — expected from the pinned platform espressif32@8.0.0; packages present:" >&2
-            ls "$HOME/.platformio/packages" >&2 || true
-            exit 1
-          fi
-          before="$(sha256sum "$lib" | cut -d' ' -f1)"
           # Build output stays in /tmp (the tree is asserted clean on tag
           # runs; a fresh checkout is clean regardless of trigger). The
-          # swap is explicit here, not the script's --swap.
-          bash patches/build_patched_esp_lcd.sh -o /tmp/esp_lcd_build
-          cp -p "$lib" "$lib.stock_ci"
-          cp -p /tmp/esp_lcd_build/libesp_lcd.a.patched "$lib"
+          # swap runs through the script's --swap — one backup/replace
+          # authority, exercised identically by local rebuilds and CI (the
+          # script's own loud missing-package failure covers the "expected
+          # from the pinned platform" case). The stock-vs-swapped-differ
+          # assertion stays HERE (not in the script): it can only judge
+          # the runner's package state, and a byte-identical swap must
+          # stop a release before publishing.
+          lib="$HOME/.platformio/packages/framework-arduinoespressif32-esp32s3-libs/lib/libesp_lcd.a"
+          before="$(sha256sum "$lib" | cut -d' ' -f1)"
+          bash patches/build_patched_esp_lcd.sh -o /tmp/esp_lcd_build --swap
           after="$(sha256sum "$lib" | cut -d' ' -f1)"
-          echo "libesp_lcd.a sha256: before=$before after=$after (backup: $lib.stock_ci)"
+          echo "libesp_lcd.a sha256: before=$before after=$after"
           if [ "$before" = "$after" ]; then
             echo "FATAL: swapped lib is byte-identical to the shipped one — the #19070 patch has no effect; investigate before publishing" >&2
             exit 1

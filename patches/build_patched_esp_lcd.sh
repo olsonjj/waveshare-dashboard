@@ -14,8 +14,8 @@
 #   4. asserts the two artifacts differ and records sha256s in a manifest
 #
 # Defaults are conservative: everything is written under patches/build/ in
-# this repo. Swapping into ~/.platformio happens only with --swap (the
-# owner runs it locally; CI does its own explicit swap step).
+# this repo. Swapping into ~/.platformio happens only with --swap (used by
+# the owner locally and by the CI release step — one swap authority).
 #
 # Usage: patches/build_patched_esp_lcd.sh [-o OUTPUT_DIR] [--swap]
 #   -o OUTPUT_DIR   where libesp_lcd.a(.stock) + manifest land
@@ -38,7 +38,19 @@ PKG_ROOT="$HOME/.platformio/packages/framework-arduinoespressif32-esp32s3-libs"
 DO_SWAP=0
 
 usage() {
-  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  cat <<'USAGE'
+Usage: patches/build_patched_esp_lcd.sh [-o OUTPUT_DIR] [--swap]
+
+Builds the esp_lcd driver with the espressif/esp-idf#19070 ghosting fix in
+  docker (espressif/idf:v5.5.5); patches/README.md is the authoritative
+  recipe.
+  -o OUTPUT_DIR   where libesp_lcd.a(.stock) + manifest.sha256 land
+                  (default: patches/build/ — gitignored, tree stays clean)
+  --swap          after a successful build, back up and replace
+                  ~/.platformio/packages/framework-arduinoespressif32-
+                  esp32s3-libs/lib/libesp_lcd.a (owner-local rebuilds AND
+                  the CI release step use this same path)
+USAGE
   exit "${1:-0}"
 }
 
@@ -84,6 +96,7 @@ docker run --rm \
     [ -d "$IDF_PATH/components/esp_lcd" ] || { echo "IDF tree not found at $IDF_PATH in the image" >&2; exit 1; }
     export IDF_CCACHE_ENABLE=1 CCACHE_DIR=/tmp/ccache
     mkdir -p /tmp/ccache
+    sh256() { sha256sum "$1" | cut -d" " -f1; }
     idf_rev="$(git -C "$IDF_PATH" rev-parse HEAD)"
     idf_desc="$(git -C "$IDF_PATH" describe --tags --always)"
     echo "IDF in image: $idf_desc ($idf_rev)"
@@ -133,8 +146,8 @@ docker run --rm \
     # Verification: the fix must measurably change the artifact. Two builds
     # of the same recipe differing only by the patch — equal bytes would
     # mean the patch silently did nothing.
-    s="$(sha256sum /out/libesp_lcd.a.stock | cut -d" " -f1)"
-    p="$(sha256sum /out/libesp_lcd.a.patched | cut -d" " -f1)"
+    s="$(sh256 /out/libesp_lcd.a.stock)"
+    p="$(sh256 /out/libesp_lcd.a.patched)"
     if [ "$s" = "$p" ]; then
       echo "FATAL: stock and patched libesp_lcd.a are identical (sha256 $s) — the patch had no effect" >&2
       exit 1
