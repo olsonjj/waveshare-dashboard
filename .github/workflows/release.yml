@@ -21,12 +21,25 @@
 # time and never echoed into logs (spec-ota "CI secrets caveat": the
 # release binary carries these values — the artifact is only as private
 # as the repo).
+#
+# The board's esp_lcd RGB driver ships precompiled (libesp_lcd.a) inside
+# the framework-arduinoespressif32-esp32s3-libs PlatformIO package — and
+# the stock ESP-IDF v5.5.5 build of it has the espressif/esp-idf#19070
+# bounce-buffer ghosting bug. Every build therefore rebuilds that driver
+# from the committed patch + recipe (patches/esp_lcd_19070.patch,
+# patches/esp_lcd_19070_minproj, patches/build_patched_esp_lcd.sh) and
+# swaps it into the package BEFORE the firmware compiles, so a release
+# image is never built against the stock buggy lib (see patches/README.md).
 
 name: firmware-release
 
 on:
   push:
     tags: ['*'] # any tag; the identity step enforces pre_build_version.py's charset
+  # Manual runs (validate the pipeline — esp_lcd rebuild, swap, compile —
+  # without cutting a release). No tag context: publishing steps are
+  # skipped, only build + shared asserts run.
+  workflow_dispatch:
 
 # Same-tag runs serialize (a re-push/force-moved tag); never cancel —
 # an interrupted run could leave a half-written release behind.
@@ -40,7 +53,12 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The esp_lcd stage adds two full IDF builds in docker (image pull
+    # + ~2x compile, ~3GB image) on top of the ~20-min firmware build.
+    # 60 is an unproven-on-runner cap: validate with a workflow_dispatch
+    # run BEFORE tagging, and tighten it if the observed run leaves a
+    # wide margin.
+    timeout-minutes: 60
     steps:
       # The tagged commit itself (github.ref = refs/tags/<tag> on a tag
       # push). fetch-depth 1 is enough: the short-sha assertion below is
@@ -49,6 +67,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Assert the release identity composes unambiguously
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -82,8 +101,20 @@ jobs:
           fi
           echo "release identity: ${tag}-g${short}"
           echo "tag=$tag" >> "$GITHUB_ENV"
+          echo "fw_version=$tag" >> "$GITHUB_ENV"
           echo "ident=${tag}-g${short}" >> "$GITHUB_ENV"
           echo "full=$full" >> "$GITHUB_ENV"
+
+      # No tag on a workflow_dispatch run: give pre_build_version.py a
+      # charset-safe FW_VERSION so it still composes "<version>-g<sha7>"
+      # (never treated as a release identity — publishing is tag-gated).
+      - name: Select a non-release build identity (workflow_dispatch)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          echo "fw_version=dispatch" >> "$GITHUB_ENV"
+          echo "ident=dispatch-g$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "full=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Generate firmware/include/secrets.h from repository secrets
         env:
@@ -142,7 +173,13 @@ jobs:
           chmod 600 firmware/include/secrets.h
           echo "firmware/include/secrets.h generated (contents not logged)"
 
-      - name: Build the firmware with FW_VERSION set to the tag
+      # PlatformIO auto-installs missing packages during a build, but the
+      # esp_lcd swap must happen BEFORE that build runs — so the pinned
+      # platform (espressif32@8.0.0, which installs the
+      # framework-arduinoespressif32-esp32s3-libs package holding the
+      # prebuilt libesp_lcd.a) is fetched explicitly here, ahead of the
+      # rebuild+swap step.
+      - name: Install PlatformIO and fetch the pinned packages
         run: |
           set -euo pipefail
           # A venv sidesteps PEP 668 (the runner's system python is
@@ -150,10 +187,46 @@ jobs:
           python3 -m venv /tmp/pio-venv
           /tmp/pio-venv/bin/pip install --quiet platformio==6.2.0
           cd firmware
+          /tmp/pio-venv/bin/pio pkg install -e waveshare-esp32-s3-lcd7
+
+      # Ship the esp_lcd #19070 ghosting fix in release images (patches/
+      # README.md): rebuild the driver from patch source with the same
+      # committed recipe local builds use (docker is preinstalled on
+      # ubuntu runners), fail loudly if the package/lib is missing, and
+      # swap the patched lib in with a backup — BEFORE the firmware
+      # compiles. A swap after the build would change nothing.
+      - name: "Rebuild the esp_lcd driver with the #19070 fix and swap it in"
+        run: |
+          set -euo pipefail
+          # Build output stays in /tmp (the tree is asserted clean on tag
+          # runs; a fresh checkout is clean regardless of trigger). The
+          # swap runs through the script's --swap — one backup/replace
+          # authority, exercised identically by local rebuilds and CI (the
+          # script's own loud missing-package failure covers the "expected
+          # from the pinned platform" case). The stock-vs-swapped-differ
+          # assertion stays HERE (not in the script): it can only judge
+          # the runner's package state, and a byte-identical swap must
+          # stop a release before publishing.
+          lib="$HOME/.platformio/packages/framework-arduinoespressif32-esp32s3-libs/lib/libesp_lcd.a"
+          before="$(sha256sum "$lib" | cut -d' ' -f1)"
+          bash patches/build_patched_esp_lcd.sh -o /tmp/esp_lcd_build --swap
+          after="$(sha256sum "$lib" | cut -d' ' -f1)"
+          echo "libesp_lcd.a sha256: before=$before after=$after"
+          if [ "$before" = "$after" ]; then
+            echo "FATAL: swapped lib is byte-identical to the shipped one — the #19070 patch has no effect; investigate before publishing" >&2
+            exit 1
+          fi
+
+      - name: Build the firmware with FW_VERSION set to the release version
+        env:
+          FW_VERSION: ${{ env.fw_version }}
+        run: |
+          set -euo pipefail
+          cd firmware
           # Same build path as `just ota-seed`: pre_build_version.py
-          # composes the identity "<tag>-g<sha7>" from FW_VERSION + this
-          # checkout's short sha.
-          FW_VERSION="$tag" /tmp/pio-venv/bin/pio run
+          # composes the identity "<FW_VERSION>-g<sha7>" from FW_VERSION +
+          # this checkout's short sha.
+          /tmp/pio-venv/bin/pio run
 
       - name: Assert the built image embeds the composed identity
         run: |
@@ -168,6 +241,7 @@ jobs:
           echo "bin=$bin" >> "$GITHUB_ENV"
 
       - name: Attach the binary to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -196,6 +270,7 @@ jobs:
           fi
 
       - name: Verify the release is exactly what the server's fetcher requires
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

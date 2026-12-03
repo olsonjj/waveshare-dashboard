@@ -51,3 +51,4 @@ __pycache__/
 firmware/include/build_stamp.h
 firmware/include/fw_version.h
 .vscode/
+patches/build/
