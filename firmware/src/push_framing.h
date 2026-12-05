@@ -34,8 +34,13 @@ typedef enum {
 
 typedef struct {
     /* Assembled line, NUL-terminated; only meaningful after a LINE
-     * event. NOT re-terminated on overflow/blank paths. */
+     * event. NOT re-terminated on overflow/blank paths. NOTE: socket
+     * bytes may contain an embedded NUL — .line/.delivered carry the
+     * frame verbatim, and it is the CONTRACT validator's job
+     * (push_contract_screen) to reject it. */
     char line[PUSH_FRAMING_MAX_LINE];
+    size_t delivered;   /* byte length of the last LINE payload (valid
+                         * after a LINE event, until the next event) */
     size_t len;         /* bytes of the current partial line */
     bool overflow;      /* current line has exceeded the bound */
 } push_line_frame_t;
@@ -45,8 +50,9 @@ void push_framing_reset(push_line_frame_t *f);
 
 /* Feed one byte; returns the event that byte completes (at most one
  * non-IDLE event per line, delivered at its '\n'). After a LINE event,
- * .line holds a NUL-terminated payload and the frame is ready for the
- * next line. */
+ * .line holds the NUL-terminated payload with .delivered its exact
+ * byte length (strlen may undercount if the stream contained a NUL),
+ * and the frame is ready for the next line. */
 push_framing_event_t push_framing_feed(push_line_frame_t *f, uint8_t c);
 
 #endif /* PUSH_FRAMING_H */

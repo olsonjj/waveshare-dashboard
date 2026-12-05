@@ -4,6 +4,7 @@ void push_framing_reset(push_line_frame_t *f)
 {
     f->len = 0;
     f->overflow = false;
+    f->delivered = 0;
 }
 
 push_framing_event_t push_framing_feed(push_line_frame_t *f, uint8_t c)
@@ -15,6 +16,7 @@ push_framing_event_t push_framing_feed(push_line_frame_t *f, uint8_t c)
             return PUSH_FRAMING_OVERSIZED;
         }
         if (f->len > 0 && f->line[f->len - 1] == '\r') f->len--;   /* CRLF */
+        f->delivered = f->len;
         f->line[f->len] = '\0';
         push_framing_event_t ev = f->len > 0 ? PUSH_FRAMING_LINE : PUSH_FRAMING_BLANK;
         f->len = 0;

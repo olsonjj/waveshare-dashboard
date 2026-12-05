@@ -39,21 +39,30 @@ bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms);
  * Whether a pending image has proven itself and should clear the marker.
  *   now_ms           — the current tick
  *   linked_since_ms  — when the push socket linked (0 = never linked)
+ *   clean_since_ms   — start of the CURRENT unbroken run of valid
+ *                      screen-state frames (0 = no run in progress). The
+ *                      board glue (push_client.cpp) zeroes this whenever
+ *                      a frame is rejected (schema, embedded NUL,
+ *                      trailing data), an oversized frame is dropped, or
+ *                      a blank newline arrives — the sustained window is
+ *                      measured over an UNBROKEN clean run (spec-ota
+ *                      story 23), so one invalid frame restarts it.
  *   last_valid_ms    — when the last contract-VALID v1 screen-state line
  *                      was processed (0 = none yet this link). The board
- *                      glue (push_client.cpp) advances this ONLY after a
- *                      complete line has passed deserialization and the
- *                      "v":1 check: malformed, oversized-drop, and
- *                      unknown-version frames must never advance it. A
- *                      broken image is precisely one that cannot produce
- *                      valid lines, so mere link liveness (any bytes) is
- *                      not enough to commit an update.
+ *                      glue advances this only on frames
+ *                      push_contract_screen() accepts: malformed,
+ *                      wrong-version, and schema-invalid frames, drops,
+ *                      and blanks must never advance it. A broken image
+ *                      is precisely one that cannot produce valid lines,
+ *                      so mere link liveness (any bytes) is not enough
+ *                      to commit an update.
  *
  * "Sustained" holds by construction: linked_since resets on every
- * reconnect and a link whose valid lines stop coming is re-keyed — its
- * last_valid_ms goes stale within OTA_SELFCHECK_FRESH_MS.
+ * reconnect (which also clears the clean run), and a link whose valid
+ * lines stop coming goes stale within OTA_SELFCHECK_FRESH_MS — the
+ * board's staleness watchdog reconnects rather than tolerating a gap.
  */
 bool ota_selfcheck_valid_due(uint32_t now_ms, uint32_t linked_since_ms,
-                             uint32_t last_valid_ms);
+                             uint32_t clean_since_ms, uint32_t last_valid_ms);
 
 #endif /* OTA_SELFCHECK_H */

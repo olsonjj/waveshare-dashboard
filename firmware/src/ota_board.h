@@ -39,6 +39,7 @@ void ota_board_set_backlight(esp_panel::drivers::Backlight* backlight);
  * otherwise). Timestamps from push_client's state machine.
  */
 void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
+                              uint32_t clean_since_ms,
                               uint32_t last_valid_screen_ms);
 
 /**

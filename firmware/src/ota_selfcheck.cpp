@@ -13,14 +13,18 @@ bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms)
 }
 
 bool ota_selfcheck_valid_due(uint32_t now_ms, uint32_t linked_since_ms,
-                             uint32_t last_valid_ms)
+                             uint32_t clean_since_ms, uint32_t last_valid_ms)
 {
-    /* never linked (or linked in the same instant with no valid line
-     * yet): nothing has been proven */
-    if (linked_since_ms == 0 || last_valid_ms == 0) return false;
+    /* never linked (or no unbroken clean run / no valid line yet):
+     * nothing has been proven */
+    if (linked_since_ms == 0 || clean_since_ms == 0 || last_valid_ms == 0)
+        return false;
 
-    /* the sustained-clean-stream window must have fully elapsed */
-    if (now_ms - linked_since_ms < OTA_SELFCHECK_SUSTAINED_MS) return false;
+    /* the sustained CLEAN window must have fully elapsed: every frame
+     * since clean_since_ms was contract-valid (any invalid one zeroes
+     * the run's start in push_client), so this is story 23's unbroken
+     * clean stream, not a merely fresh timestamp */
+    if (now_ms - clean_since_ms < OTA_SELFCHECK_SUSTAINED_MS) return false;
 
     /* and a VALID line must have landed recently (see
      * OTA_SELFCHECK_FRESH_MS) — link liveness alone proves nothing */

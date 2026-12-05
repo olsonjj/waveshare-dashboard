@@ -46,13 +46,27 @@ static void test_empty_stream_never_emits_a_frame(void)
     TEST_ASSERT_FALSE(f.overflow);
 }
 
-static void test_lines_reuse_the_frame(void)
+static void test_lines_reuse_the_frame_and_carry_the_payload_length(void)
 {
     push_framing_reset(&f);
     TEST_ASSERT_EQUAL(PUSH_FRAMING_LINE, feed_str("one\n"));
     TEST_ASSERT_EQUAL_STRING("one", f.line);
+    TEST_ASSERT_EQUAL_size_t(3, f.delivered);
     TEST_ASSERT_EQUAL(PUSH_FRAMING_LINE, feed_str("two\n"));
     TEST_ASSERT_EQUAL_STRING("two", f.line);
+    TEST_ASSERT_EQUAL_size_t(3, f.delivered);
+}
+
+/* a socket NUL must reach the contract validator verbatim: framing
+ * carries the frame and its exact byte length, hiding nothing */
+static void test_embedded_nul_is_carried_verbatim(void)
+{
+    push_framing_reset(&f);
+    feed_str("ab");
+    TEST_ASSERT_EQUAL(PUSH_FRAMING_IDLE, push_framing_feed(&f, (uint8_t)'\0'));
+    TEST_ASSERT_EQUAL(PUSH_FRAMING_LINE, feed_str("c\n"));
+    TEST_ASSERT_EQUAL_size_t(4, f.delivered);   /* a,b,NUL,c — strlen would say 2 */
+    TEST_ASSERT_EQUAL_UINT8('\0', (uint8_t)f.line[2]);
 }
 
 static void test_crlf_is_stripped(void)
@@ -125,7 +139,8 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_empty_stream_never_emits_a_frame);
-    RUN_TEST(test_lines_reuse_the_frame);
+    RUN_TEST(test_lines_reuse_the_frame_and_carry_the_payload_length);
+    RUN_TEST(test_embedded_nul_is_carried_verbatim);
     RUN_TEST(test_crlf_is_stripped);
     RUN_TEST(test_blank_lines_are_inert);
     RUN_TEST(test_a_line_exactly_at_the_bound_is_accepted);
