@@ -60,8 +60,9 @@ pub struct Summary {
     pub days_failed: u64,
 }
 
-/// The inclusive calendar range to walk, or `None` when `Full` finds an
-/// empty `day` table (nothing to push; the CLI says so and exits 0).
+/// The inclusive calendar range to walk, or `None` when the local `day`
+/// table is empty (`--from` or `--full`: nothing to push; the CLI says so
+/// and exits 0).
 pub fn resolve(
     conn: &Connection,
     target: &ResyncTarget,
@@ -73,14 +74,16 @@ pub fn resolve(
     };
     Ok(match target {
         ResyncTarget::From { from } => {
-            // latest local day, but never before `from`; an unparsable key
-            // fails loudly like the `Full` branch — keys are always the
+            // latest local day, but never before `from`. An empty history
+            // is nothing to push — Ok(None), same as `Full` (the CLI says
+            // so and exits 0); only an EXISTING unparsable key fails
+            // loudly like the `Full` branch — keys are always the
             // server's own ISO dates, anything else is local corruption
-            let upper = range()?
-                .and_then(|(_, max)| parse_date(&max))
-                .ok_or_else(|| range_not_parsable())?
-                .max(*from);
-            Some((*from, upper))
+            match range()? {
+                None => None,
+                Some((_, max)) => Some((*from,
+                    parse_date(&max).ok_or_else(range_not_parsable)?.max(*from))),
+            }
         }
         ResyncTarget::Full => match range()? {
             None => None,
@@ -221,6 +224,17 @@ mod tests {
     fn resolve_full_is_none_on_no_local_rows() {
         let conn = mem_db();
         assert_eq!(resolve(&conn, &ResyncTarget::Full).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_from_is_none_on_no_local_rows() {
+        // regression: the `--from` branch used to conflate an empty
+        // history with an unparsable key and exit 1 with "local `day`
+        // key is not YYYY-MM-DD — local corruption"
+        let conn = mem_db();
+        let empty = resolve(&conn, &ResyncTarget::From { from: d("2026-11-01") })
+            .unwrap();
+        assert_eq!(empty, None);
     }
 
     #[test]
