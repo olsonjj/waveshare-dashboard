@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# run.sh — test entry. Boots a disposable Postgres (Docker), runs the
-# history schema migration seam and the health-handler seam against it,
-# then confirms the BUILT app (`npm run build` output) serves
-# GET /api/health round-tripping that database over real HTTP, and runs
-# the ticket-02 HTTP-boundary tests (POST /ingest + GET /history) against
-# the same built app + disposable DB.
+# run.sh — test entry. First the pure seams that need no services
+# (calendar helpers, test/dates.test.ts), then boots a disposable
+# Postgres (Docker), runs the history schema migration seam and the
+# health-handler seam against it, then confirms the BUILT app (`npm run
+# build` output) serves GET /api/health round-tripping that database
+# over real HTTP, and runs the ticket-02 HTTP-boundary tests (POST
+# /ingest + GET /history) against the same built app + disposable DB.
 #
 # Skipped cleanly (exit 0) when Docker is unavailable — the PR records it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+echo "== calendar seam tests (pure, no services needed)"
+node --test test/dates.test.ts
 
 PG_CONTAINER=waveshare-history-ticket01-pg
 PG_PORT="${PG_PORT:-15433}"

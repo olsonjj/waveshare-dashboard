@@ -31,7 +31,10 @@
 #include "fw_version.h"              // FW_VERSION_IDENT (generated pre-build)
 #include "ota_board.h"               // pending-verify selfcheck pump
 #include "ota_receiver.h"            // in-session resume state for hello
+#include "ota_selfcheck.h"           // clean-run transition helper
 #include "ota_wire.h"                // ota-line dispatcher + reply formatting
+#include "push_framing.h"            // newline framing seam (pure, host-tested)
+#include "push_contract.h"           // contract schema validation seam (pure)
 
 /* ---------- constants ---------- */
 
@@ -53,9 +56,10 @@ static const uint32_t STREAM_STALE_MS = 15UL * 1000UL;
 static const TickType_t UI_LOCK_TIMEOUT = pdMS_TO_TICKS(5000);
 
 /* one JSON line per second (server/src/contract.rs); oversized lines
- * are dropped and logged */
-#define N_BUCKETS 96
-static const size_t LINE_BUF_LEN = 4096;   /* hist arrays: ~1.1-1.4 KB lines */
+ * are dropped whole — the framing seam (push_framing.h) owns that
+ * policy, never the truncated contents; schema validity is the
+ * contract seam's (push_contract.h) */
+#define N_BUCKETS PUSH_CONTRACT_BUCKETS  /* dashboard_ui chart arrays */
 
 /* ---------- state ---------- */
 
@@ -74,9 +78,25 @@ static uint32_t state_since_ms = 0;
 static uint32_t next_action_ms = 0;   /* backoff expiry / socket retry */
 static uint32_t wifi_fail_count = 0;
 static NetworkClient sock;
-static char line_buf[LINE_BUF_LEN];
-static size_t line_len = 0;
-static uint32_t last_line_ms = 0;   /* last complete line (staleness watchdog) */
+static push_line_frame_t s_frame;   /* newline framing: oversized lines are
+                                     * dropped whole, never truncated (see
+                                     * push_framing.h + test_push_framing) */
+/* Last complete line of ANY kind (even an oversized drop): proves the
+ * link is alive, nothing more. Feeds the staleness watchdog. */
+static uint32_t last_line_ms = 0;
+/* Last contract-VALID v1 screen-state line, advanced by process_line
+ * only after push_contract_screen() accepts the full frame (schema,
+ * types, array shapes, no hidden/trailing bytes). The OTA selfcheck
+ * must key on THIS, not last_line_ms: a stream of malformed or
+ * unknown-version lines keeps the link alive but proves nothing about
+ * a pending image's data path, so it must not validate one. */
+static uint32_t last_valid_screen_ms = 0;
+/* Start of the CURRENT unbroken run of valid screen-state frames (0 =
+ * empty): set on the first valid line after a link/streak reset, zeroed
+ * by any rejected frame, oversized drop, or blank newline. This is the
+ * "sustained" half of spec-ota story 23 — the selfcheck window measures
+ * an UNBROKEN clean run, not merely a fresh last-valid timestamp. */
+static uint32_t valid_run_start_ms = 0;
 /* Cached endpoint "ip:port" of the LINKED socket, owned by the tick
  * (loop task): a UI-task remoteIP() probe would race the tick's
  * sock.stop()/connect(). Cleared whenever the state machine is not
@@ -147,11 +167,15 @@ public:
 
 /* route one parsed "ota" object through ota_wire.cpp and send the reply
  * back on the same socket; idle board cost is only the key probe in
- * process_line (once per second) */
-static void handle_ota_line(JsonDocument& doc)
+ * process_line (once per second). Returns true when the frame was a
+ * recognized OTA op (routed, even if the receiver rejected the offer);
+ * false means the frame was DROPPED (not an object / unknown op), which
+ * breaks the screen clean run. Valid OTA frames are transparent to the
+ * clean run; they neither start it nor advance last_valid_screen_ms. */
+static bool handle_ota_line(JsonDocument& doc)
 {
     JsonObjectConst ota = doc["ota"];
-    if (ota.isNull()) return;
+    if (ota.isNull()) return false;
 
     OtaWireMsg msg = {};   /* zero fields = null fw/b64/sha; the receiver
                             * rejects a malformed op explicitly */
@@ -167,79 +191,68 @@ static void handle_ota_line(JsonDocument& doc)
     if (!ota_wire_route(&msg, reply, sizeof(reply), &reply_len)) {
         Serial.printf("[push] unknown ota op '%s' — line dropped\n",
                       msg.op ? msg.op : "(none)");
-        return;
+        return false;
     }
     /* write failure deliberately ignored: silence trips the staleness
      * watchdog, whose reconnect carries the resume offset — self-heal */
     sock.write((const uint8_t*)reply, reply_len);
+    return true;
 }
 
-static void process_line(char *line)
+static void process_line(char *line, size_t len)
 {
+    /* The screen parser and the OTA re-parse share one PSRAM-backed
+     * document: screen-state parsing used to live here with this
+     * allocator, and the strict validator must not move its per-line
+     * allocations into internal RAM. */
     static PsramAllocator alloc;
     static JsonDocument doc(&alloc);
-    doc.clear();
-    DeserializationError err = deserializeJson(doc, line);
-    if (err) {
-        Serial.printf("[push] JSON parse failed: %s\n", err.c_str());
-        return;
-    }
-    if ((doc["v"] | 0u) != 1u) {
-        Serial.println("[push] unknown contract version - line dropped");
-        return;
-    }
 
-    /* ota lines are routed before screen-state handling: an ota line
-     * carries no screen fields, so fall-through would zero the dashboard */
-    if (!doc["ota"].isNull()) {
-        handle_ota_line(doc);
+    push_screen_state_t state;
+    push_contract_status_t st = push_contract_screen(line, len, &state, doc);
+    if (st == PUSH_CONTRACT_OTA_LINE) {
+        /* rare frame: re-parse for the ota member (NUL-free and fully
+         * consumed by construction — push_contract validated the frame)
+         * and route. A re-parse failure or a dropped/unknown OTA op
+         * breaks the clean run; a recognized op is transparent to it. */
+        doc.clear();
+        DeserializationError err = deserializeJson(doc, line, len);
+        if (err) {
+            Serial.printf("[push] OTA line re-parse failed: %s\n", err.c_str());
+            valid_run_start_ms = ota_selfcheck_clean_run_update(
+                valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
+            return;
+        }
+        if (!handle_ota_line(doc)) {
+            valid_run_start_ms = ota_selfcheck_clean_run_update(
+                valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
+            return;
+        }
+        /* recognized OTA frames are transparent to the screen run */
+        valid_run_start_ms = ota_selfcheck_clean_run_update(
+            valid_run_start_ms, OTA_CLEAN_FRAME_TRANSPARENT, millis());
+        return;
+    }
+    if (st != PUSH_CONTRACT_OK) {
+        /* a frame that fails the contract is link liveness only — it
+         * must NOT advance the OTA validity currency, and it breaks
+         * the unbroken valid run (spec-ota story 23) */
+        Serial.printf("[push] screen line rejected (%s) — dropped\n",
+                      push_contract_status_text(st));
+        valid_run_start_ms = ota_selfcheck_clean_run_update(
+            valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
         return;
     }
 
     /* the pushed epoch is the ONLY time source; nudge only on > 5 s
      * drift so the RTC isn't stomped mid-render every second */
-    time_t epoch = doc["epoch"] | (time_t)0;
+    time_t epoch = (time_t)state.epoch;
     if (epoch > 0) {
         if ((time_t)llabs((long long)(time(nullptr) - epoch)) > 5) {
             struct timeval tv = { epoch, 0 };
             settimeofday(&tv, nullptr);
         }
     }
-
-    /* the line is COMPLETE — a dropped line costs one second, nothing more */
-    uint32_t watts_now = doc["watts_now"] | 0u;
-    uint32_t wh_today = doc["wh_today"] | 0u;
-    uint32_t peak = doc["watts_peak_today"] | 0u;
-    uint32_t wh_7day = doc["wh_7day"] | 0u;
-
-    float kwh[N_BUCKETS];
-    for (int i = 0; i < N_BUCKETS; i++) kwh[i] = -1.0f;   /* -1 = no bar */
-    JsonArrayConst arr = doc["kwh_15m"];
-    if (!arr.isNull()) {
-        int n = arr.size() < N_BUCKETS ? (int)arr.size() : N_BUCKETS;
-        for (int i = 0; i < n; i++) {
-            kwh[i] = arr[i] | (-1.0f);
-        }
-    }
-
-    /* history windows: trailing 30 days / 26 Mon-Sun weeks; -1.0 = not
-     * recorded (renders as an empty gap, never a 0.0 kWh bar) */
-    static const int N_HIST_DAYS = 30;
-    static const int N_HIST_WEEKS = 26;
-    float hist_days[N_HIST_DAYS], hist_weeks[N_HIST_WEEKS];
-    for (int i = 0; i < N_HIST_DAYS; i++) hist_days[i] = -1.0f;
-    for (int i = 0; i < N_HIST_WEEKS; i++) hist_weeks[i] = -1.0f;
-    JsonArrayConst hdays = doc["history_days_kwh"];
-    if (!hdays.isNull()) {
-        int n = hdays.size() < N_HIST_DAYS ? (int)hdays.size() : N_HIST_DAYS;
-        for (int i = 0; i < n; i++) hist_days[i] = hdays[i] | (-1.0f);
-    }
-    JsonArrayConst hwks = doc["history_weeks_kwh"];
-    if (!hwks.isNull()) {
-        int n = hwks.size() < N_HIST_WEEKS ? (int)hwks.size() : N_HIST_WEEKS;
-        for (int i = 0; i < n; i++) hist_weeks[i] = hwks[i] | (-1.0f);
-    }
-
 
     char upd[16] = "--:--";
     if (epoch > 0) {
@@ -248,43 +261,31 @@ static void process_line(char *line)
         strftime(upd, sizeof(upd), "%I:%M %p", &tmv);
     }
 
+    /* The line is COMPLETE and contract-VALID: one v1 JSON object, no
+     * trailing or hidden bytes, every screen member present and typed.
+     * Only this advances the timestamp a pending-verify image is
+     * validated against — and only an UNBROKEN run of these sustains
+     * it (spec-ota story 23). */
+    last_valid_screen_ms = millis();
+    valid_run_start_ms = ota_selfcheck_clean_run_update(
+        valid_run_start_ms, OTA_CLEAN_FRAME_VALID_SCREEN,
+        last_valid_screen_ms);
+
     /* While a transfer is active the full-screen update view owns the
-     * screen (spec-ota "Board UI"): lines still parse (staleness
-     * watchdog) but the dashboard must not redraw behind the view. */
+     * screen (spec-ota "Board UI"): lines still validate (staleness
+     * watchdog + selfcheck currency) but the dashboard must not redraw
+     * behind the view. */
     if (ota_receiver_progress(nullptr, nullptr)) return;
 
     if (esp_lv_adapter_lock(UI_LOCK_TIMEOUT) == ESP_OK) {
-        dashboard_ui_set_solar(watts_now, wh_today, peak, wh_7day, upd);
-        dashboard_ui_set_chart(kwh);
-        dashboard_ui_set_history(hist_days, hist_weeks);
+        dashboard_ui_set_solar(state.watts_now, state.wh_today,
+                               state.watts_peak_today, state.wh_7day, upd);
+        dashboard_ui_set_chart(state.kwh_15m);
+        dashboard_ui_set_history(state.days_kwh, state.weeks_kwh);
         esp_lv_adapter_unlock();
     } else {
         Serial.println("[push] ui lock TIMEOUT - update skipped");
     }
-}
-
-/* feed one byte; a complete line is processed immediately */
-static void feed_byte(uint8_t c)
-{
-    if (c == '\n') {
-        /* clamp an oversized line's counter before the NUL write (the
-         * truncated line is dropped below anyway) */
-        if (line_len > LINE_BUF_LEN - 1) line_len = LINE_BUF_LEN - 1;
-        if (line_len > 0 && line_buf[line_len - 1] == '\r') line_len--;
-        line_buf[line_len] = '\0';
-        if (line_len > 0) process_line(line_buf);
-        last_line_ms = millis();   /* any complete line proves the stream is alive */
-        line_len = 0;
-        return;
-    }
-    if (line_len >= LINE_BUF_LEN - 1) {          /* oversized: drop the line */
-        if (line_len == LINE_BUF_LEN - 1)
-            Serial.printf("[push] line over %u B dropped\n",
-                          (unsigned)(LINE_BUF_LEN - 1));
-        line_len++;                              /* keep eating until '\n' */
-        return;
-    }
-    line_buf[line_len++] = (char)c;
 }
 
 /* ---------- link-state reporting (header NETWORK LOST pill) ---------- */
@@ -413,8 +414,10 @@ void push_client_tick(void)
             if (sock.connect(PUSH_SERVER_HOST, PUSH_SERVER_PORT)) {
                 Serial.println("[push] linked — reading 1 s push stream");
                 send_hello();   /* every (re)connect announces the build */
-                line_len = 0;
-                last_line_ms = millis();   /* grace period starts now */
+                push_framing_reset(&s_frame);
+                last_line_ms = millis();       /* link-liveness grace period */
+                last_valid_screen_ms = 0;      /* nothing proven this link */
+                valid_run_start_ms = 0;        /* no clean run yet either */
                 snprintf(endpoint_cache, sizeof(endpoint_cache), "%s:%u",
                          sock.remoteIP().toString().c_str(),
                          (unsigned)PUSH_SERVER_PORT);
@@ -445,7 +448,26 @@ void push_client_tick(void)
         while (sock.available() > 0) {
             int c = sock.read();
             if (c < 0) break;
-            feed_byte((uint8_t)c);
+            switch (push_framing_feed(&s_frame, (uint8_t)c)) {
+            case PUSH_FRAMING_LINE:
+                process_line(s_frame.line, s_frame.delivered);
+                last_line_ms = millis();   /* complete frame: link alive */
+                break;
+            case PUSH_FRAMING_OVERSIZED:
+                Serial.printf("[push] line over %u B dropped\n",
+                              (unsigned)(PUSH_FRAMING_MAX_LINE - 1));
+                last_line_ms = millis();   /* bytes prove the link, not validity */
+                valid_run_start_ms = ota_selfcheck_clean_run_update(
+                    valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
+                break;
+            case PUSH_FRAMING_BLANK:
+                last_line_ms = millis();
+                valid_run_start_ms = ota_selfcheck_clean_run_update(
+                    valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
+                break;
+            default:
+                break;
+            }
         }
         break;
     }
@@ -455,10 +477,13 @@ void push_client_tick(void)
 
     /* OTA pumps: stall clock first (its abort drops the update view on
      * this same pass), then the view, then the selfcheck — all RAM-flag
-     * early-outs when idle */
+     * early-outs when idle. The selfcheck keys on valid-line currency
+     * (last_valid_screen_ms) AND the unbroken clean run
+     * (valid_run_start_ms), never on raw link liveness. */
     ota_board_transfer_tick();
     report_ota_view();
-    ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
+    ota_board_selfcheck_tick(state == LINKED, state_since_ms,
+                             valid_run_start_ms, last_valid_screen_ms);
 
     /* reboot flag from the receiver's seam, after the done status went out */
     ota_board_reboot_pump();

@@ -7,6 +7,10 @@
 // the browser clock, so off-timezone viewers see the day the server fills.
 import { useEffect, useState } from 'react'
 import type { HistoryBucketRow, HistoryDay, HistoryResponse } from '~/history.ts'
+// Pure "YYYY-MM-DD" calendar helpers (harness seam: test/dates.test.ts).
+// UTC-only arithmetic — the previous offset()+local-clock mix shifted
+// daily/weekly windows a day across DST transitions.
+import { fmtUtc, offsetDate, weekStartOf } from '~/dates.ts'
 
 const POLL_MS = 60_000
 const BUCKETS_PER_DAY = 96 // 15-minute slots; index 0 = 12:00 AM (device parity)
@@ -14,24 +18,8 @@ const HOUR_SPAN_MIN = 15
 const N_HIST_DAYS = 30 // device: 30 daily bars
 const N_HIST_WEEKS = 26 // device: 26 Mon-Sun weekly bars
 
-// Pure derivations — exported for the (future) harness unit seam.
-export function fmtDate(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-}
-
-// "YYYY-MM-DD" (verbatim-text territory; parse-free arithmetic lives in UTC).
-function offsetDate(anchor: string, deltaDays: number): string {
-  const t = Date.UTC(+anchor.slice(0, 4), +anchor.slice(5, 7) - 1, +anchor.slice(8, 10))
-  return fmtDate(new Date(t + deltaDays * 86_400_000 + new Date(t).getTimezoneOffset() * 60_000))
-}
-
-// Monday of the anchor's local Mon–Sun week (device: local_date_offset).
-export function weekStartOf(date: string): string {
-  const d = new Date(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10))
-  const back = d.getDay() === 0 ? 6 : d.getDay() - 1
-  return fmtDate(new Date(d.getFullYear(), d.getMonth(), d.getDate() - back))
-}
+// Pure derivations below are the next harness unit seam — the calendar
+// helpers are already covered by test/dates.test.ts (via ~/dates.ts).
 
 export function sumKwh(rows: HistoryBucketRow[]): number {
   return rows.reduce((acc, r) => acc + (r.kwh ?? 0), 0)
@@ -175,10 +163,14 @@ function useDashboardData(): Load {
   useEffect(() => {
     let alive = true
     // One request serves both tabs: the trailing 30 days give today's
-    // buckets, the 7-day yield, and the history window.
+    // buckets, the 7-day yield, and the history window. The range uses
+    // the UTC clock (never behind the server's Pacific date, so
+    // [from, to] always contains the server's current day from any
+    // viewer timezone) with one day of `from` slack for that skew; the
+    // display anchor comes from the payload (latestDate), never a clock.
     async function pull() {
-      const today = fmtDate(new Date())
-      const from = fmtDate(new Date(Date.now() - (N_HIST_DAYS - 1) * 86_400_000))
+      const today = fmtUtc(new Date())
+      const from = fmtUtc(new Date(Date.now() - N_HIST_DAYS * 86_400_000))
       try {
         const res = await fetch(`/history?from=${from}&to=${today}`)
         if (!res.ok) throw new Error(`GET /history → ${res.status}`)
