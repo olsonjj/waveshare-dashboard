@@ -31,6 +31,7 @@
 #include "fw_version.h"              // FW_VERSION_IDENT (generated pre-build)
 #include "ota_board.h"               // pending-verify selfcheck pump
 #include "ota_receiver.h"            // in-session resume state for hello
+#include "ota_selfcheck.h"           // clean-run transition helper
 #include "ota_wire.h"                // ota-line dispatcher + reply formatting
 #include "push_framing.h"            // newline framing seam (pure, host-tested)
 #include "push_contract.h"           // contract schema validation seam (pure)
@@ -84,10 +85,11 @@ static push_line_frame_t s_frame;   /* newline framing: oversized lines are
  * link is alive, nothing more. Feeds the staleness watchdog. */
 static uint32_t last_line_ms = 0;
 /* Last contract-VALID v1 screen-state line, advanced by process_line
- * only after full deserialization + the "v":1 check pass. The OTA
- * selfcheck must key on THIS, not last_line_ms: a stream of malformed
- * or unknown-version lines keeps the link alive but proves nothing
- * about a pending image's data path, so it must not validate one. */
+ * only after push_contract_screen() accepts the full frame (schema,
+ * types, array shapes, no hidden/trailing bytes). The OTA selfcheck
+ * must key on THIS, not last_line_ms: a stream of malformed or
+ * unknown-version lines keeps the link alive but proves nothing about
+ * a pending image's data path, so it must not validate one. */
 static uint32_t last_valid_screen_ms = 0;
 /* Start of the CURRENT unbroken run of valid screen-state frames (0 =
  * empty): set on the first valid line after a link/streak reset, zeroed
@@ -165,11 +167,15 @@ public:
 
 /* route one parsed "ota" object through ota_wire.cpp and send the reply
  * back on the same socket; idle board cost is only the key probe in
- * process_line (once per second) */
-static void handle_ota_line(JsonDocument& doc)
+ * process_line (once per second). Returns true when the frame was a
+ * recognized OTA op (routed, even if the receiver rejected the offer);
+ * false means the frame was DROPPED (not an object / unknown op), which
+ * breaks the screen clean run. Valid OTA frames are transparent to the
+ * clean run; they neither start it nor advance last_valid_screen_ms. */
+static bool handle_ota_line(JsonDocument& doc)
 {
     JsonObjectConst ota = doc["ota"];
-    if (ota.isNull()) return;
+    if (ota.isNull()) return false;
 
     OtaWireMsg msg = {};   /* zero fields = null fw/b64/sha; the receiver
                             * rejects a malformed op explicitly */
@@ -185,30 +191,46 @@ static void handle_ota_line(JsonDocument& doc)
     if (!ota_wire_route(&msg, reply, sizeof(reply), &reply_len)) {
         Serial.printf("[push] unknown ota op '%s' — line dropped\n",
                       msg.op ? msg.op : "(none)");
-        return;
+        return false;
     }
     /* write failure deliberately ignored: silence trips the staleness
      * watchdog, whose reconnect carries the resume offset — self-heal */
     sock.write((const uint8_t*)reply, reply_len);
+    return true;
 }
 
 static void process_line(char *line, size_t len)
 {
+    /* The screen parser and the OTA re-parse share one PSRAM-backed
+     * document: screen-state parsing used to live here with this
+     * allocator, and the strict validator must not move its per-line
+     * allocations into internal RAM. */
+    static PsramAllocator alloc;
+    static JsonDocument doc(&alloc);
+
     push_screen_state_t state;
-    push_contract_status_t st = push_contract_screen(line, len, &state);
+    push_contract_status_t st = push_contract_screen(line, len, &state, doc);
     if (st == PUSH_CONTRACT_OTA_LINE) {
         /* rare frame: re-parse for the ota member (NUL-free and fully
          * consumed by construction — push_contract validated the frame)
-         * and route; ota_wire rejects malformed ops outright */
-        static PsramAllocator alloc;
-        static JsonDocument doc(&alloc);
+         * and route. A re-parse failure or a dropped/unknown OTA op
+         * breaks the clean run; a recognized op is transparent to it. */
         doc.clear();
         DeserializationError err = deserializeJson(doc, line, len);
         if (err) {
             Serial.printf("[push] OTA line re-parse failed: %s\n", err.c_str());
+            valid_run_start_ms = ota_selfcheck_clean_run_update(
+                valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
             return;
         }
-        handle_ota_line(doc);
+        if (!handle_ota_line(doc)) {
+            valid_run_start_ms = ota_selfcheck_clean_run_update(
+                valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
+            return;
+        }
+        /* recognized OTA frames are transparent to the screen run */
+        valid_run_start_ms = ota_selfcheck_clean_run_update(
+            valid_run_start_ms, OTA_CLEAN_FRAME_TRANSPARENT, millis());
         return;
     }
     if (st != PUSH_CONTRACT_OK) {
@@ -217,7 +239,8 @@ static void process_line(char *line, size_t len)
          * the unbroken valid run (spec-ota story 23) */
         Serial.printf("[push] screen line rejected (%s) — dropped\n",
                       push_contract_status_text(st));
-        valid_run_start_ms = 0;
+        valid_run_start_ms = ota_selfcheck_clean_run_update(
+            valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
         return;
     }
 
@@ -244,7 +267,9 @@ static void process_line(char *line, size_t len)
      * validated against — and only an UNBROKEN run of these sustains
      * it (spec-ota story 23). */
     last_valid_screen_ms = millis();
-    if (valid_run_start_ms == 0) valid_run_start_ms = last_valid_screen_ms;
+    valid_run_start_ms = ota_selfcheck_clean_run_update(
+        valid_run_start_ms, OTA_CLEAN_FRAME_VALID_SCREEN,
+        last_valid_screen_ms);
 
     /* While a transfer is active the full-screen update view owns the
      * screen (spec-ota "Board UI"): lines still validate (staleness
@@ -432,11 +457,13 @@ void push_client_tick(void)
                 Serial.printf("[push] line over %u B dropped\n",
                               (unsigned)(PUSH_FRAMING_MAX_LINE - 1));
                 last_line_ms = millis();   /* bytes prove the link, not validity */
-                valid_run_start_ms = 0;    /* a dropped frame breaks the clean run */
+                valid_run_start_ms = ota_selfcheck_clean_run_update(
+                    valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
                 break;
             case PUSH_FRAMING_BLANK:
                 last_line_ms = millis();
-                valid_run_start_ms = 0;    /* a bare newline is not a contract frame */
+                valid_run_start_ms = ota_selfcheck_clean_run_update(
+                    valid_run_start_ms, OTA_CLEAN_FRAME_BREAK, millis());
                 break;
             default:
                 break;

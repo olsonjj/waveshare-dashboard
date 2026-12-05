@@ -65,7 +65,8 @@ static push_contract_status_t check(const std::string &line,
                                     push_screen_state_t *out)
 {
     memset(out, 0, sizeof(*out));
-    return push_contract_screen(line.data(), line.size(), out);
+    ArduinoJson::JsonDocument doc;
+    return push_contract_screen(line.data(), line.size(), out, doc);
 }
 
 static void replace_first(std::string &line, const std::string &from,
@@ -111,6 +112,26 @@ static void test_full_screen_line_is_valid_and_extracted(void)
     TEST_ASSERT_EQUAL_FLOAT(0.25, st.kwh_15m[3]);
     TEST_ASSERT_EQUAL_FLOAT(18.4, st.days_kwh[29]);
     TEST_ASSERT_EQUAL_FLOAT(112.5, st.weeks_kwh[25]);
+}
+
+static void test_extraction_is_per_call(void)
+{
+    push_screen_state_t first, second;
+    memset(&first, 0, sizeof(first));
+    memset(&second, 0, sizeof(second));
+
+    std::string second_line = screen_line();
+    replace_first(second_line, "\"watts_now\":3840", "\"watts_now\":1234");
+
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_OK, check(screen_line(), &first));
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_OK, check(second_line, &second));
+
+    /* the second call must fill ITS caller's buffer, not the first's */
+    TEST_ASSERT_EQUAL_UINT32(3840, first.watts_now);
+    TEST_ASSERT_EQUAL_UINT32(1234, second.watts_now);
+    TEST_ASSERT_EQUAL_FLOAT(0.25, second.kwh_15m[0]);
+    TEST_ASSERT_EQUAL_FLOAT(18.4, second.days_kwh[29]);
+    TEST_ASSERT_EQUAL_FLOAT(112.5, second.weeks_kwh[25]);
 }
 
 static void test_whitespace_around_the_frame_is_fine(void)
@@ -184,8 +205,9 @@ static void test_embedded_nul_is_rejected(void)
     std::string line = screen_line();
     size_t cut = line.find("\"watts_now\"");
     line[cut] = '\0';                       // NUL inside the frame bytes
+    ArduinoJson::JsonDocument doc;
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_EMBEDDED_NUL,
-                      push_contract_screen(line.data(), line.size(), &st));
+                      push_contract_screen(line.data(), line.size(), &st, doc));
 }
 
 static void test_trailing_data_is_rejected(void)
@@ -194,8 +216,23 @@ static void test_trailing_data_is_rejected(void)
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + "garbage", &st));
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + " {\"v\":1}", &st));
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + "5", &st));
+    /* an array-wrapper parser stops at the first ']' and ignores the
+     * rest — the exact full-consumption regression */
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + "]", &st));
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + "]garbage", &st));
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check(screen_line() + "{}", &st));
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check("{", &st));
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON, check("[1,2]", &st));   // not an object
+}
+
+static void test_direct_frame_over_the_bound_is_rejected(void)
+{
+    push_screen_state_t st;
+    std::string line = screen_line();
+    line.append(PUSH_FRAMING_MAX_LINE - line.size(), ' ');
+    ArduinoJson::JsonDocument doc;
+    TEST_ASSERT_EQUAL(PUSH_CONTRACT_NOT_JSON,
+                      push_contract_screen(line.data(), line.size(), &st, doc));
 }
 
 static void test_empty_frame_is_rejected(void)
@@ -207,8 +244,10 @@ static void test_empty_frame_is_rejected(void)
 static void test_ota_frame_routes_as_ota_line(void)
 {
     push_screen_state_t st;
+    ArduinoJson::JsonDocument doc;
+    const std::string line = "{\"v\":1,\"ota\":{\"op\":\"ping\"}}";
     TEST_ASSERT_EQUAL(PUSH_CONTRACT_OTA_LINE,
-                      check("{\"v\":1,\"ota\":{\"op\":\"ping\"}}", &st));
+                      push_contract_screen(line.data(), line.size(), &st, doc));
 }
 
 static void test_status_text_is_total(void)
@@ -221,6 +260,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_full_screen_line_is_valid_and_extracted);
+    RUN_TEST(test_extraction_is_per_call);
     RUN_TEST(test_whitespace_around_the_frame_is_fine);
     RUN_TEST(test_v1_only_line_is_not_valid_screen_state);
     RUN_TEST(test_missing_or_wrong_version_is_rejected);
@@ -229,6 +269,7 @@ int main(void)
     RUN_TEST(test_arrays_are_exactly_the_contract_shape);
     RUN_TEST(test_embedded_nul_is_rejected);
     RUN_TEST(test_trailing_data_is_rejected);
+    RUN_TEST(test_direct_frame_over_the_bound_is_rejected);
     RUN_TEST(test_empty_frame_is_rejected);
     RUN_TEST(test_ota_frame_routes_as_ota_line);
     RUN_TEST(test_status_text_is_total);

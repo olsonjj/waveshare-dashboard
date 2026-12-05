@@ -27,6 +27,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <ArduinoJson.hpp>
+
 #include "push_framing.h"   /* frame length bound */
 
 /* Contracted array lengths (server/src/contract.rs). */
@@ -66,11 +68,14 @@ typedef struct {
 /**
  * Parse + validate one frame (exactly `len` bytes — no NUL, no newline)
  * and fill `out` (undefined unless the status is PUSH_CONTRACT_OK).
- * Static single-call state: not reentrant; the board caller is the
- * single-threaded push tick.
+ * The caller supplies the reusable JsonDocument, so allocation policy
+ * (internal heap vs PSRAM) stays with the caller. Distinct documents may
+ * be used concurrently; a single document must not be shared across
+ * concurrent calls.
  */
 push_contract_status_t push_contract_screen(const char *line, size_t len,
-                                            push_screen_state_t *out);
+                                            push_screen_state_t *out,
+                                            ArduinoJson::JsonDocument& doc);
 
 /* Human-readable status for logs and tests. */
 const char *push_contract_status_text(push_contract_status_t status);

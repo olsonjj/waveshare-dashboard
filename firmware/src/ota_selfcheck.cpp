@@ -32,3 +32,13 @@ bool ota_selfcheck_valid_due(uint32_t now_ms, uint32_t linked_since_ms,
 
     return true;
 }
+
+uint32_t ota_selfcheck_clean_run_update(uint32_t clean_since_ms,
+                                        ota_clean_frame_t frame,
+                                        uint32_t now_ms)
+{
+    if (frame == OTA_CLEAN_FRAME_BREAK) return 0;
+    if (frame == OTA_CLEAN_FRAME_TRANSPARENT) return clean_since_ms;
+    /* valid screen frame: start a run if none is active, else hold */
+    return clean_since_ms == 0 ? now_ms : clean_since_ms;
+}

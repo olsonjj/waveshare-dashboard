@@ -51,6 +51,20 @@ void test_stale_stream_is_not_clean(void)
     TEST_ASSERT_TRUE(ota_selfcheck_valid_due(120000, 1000, 1000, 105000));
 }
 
+void test_clean_run_transitions(void)
+{
+    /* valid screen frames start/hold the run; transparent OTA frames
+     * leave it untouched; any break zeroes it */
+    TEST_ASSERT_EQUAL_UINT32(1000, ota_selfcheck_clean_run_update(
+        0, OTA_CLEAN_FRAME_VALID_SCREEN, 1000));
+    TEST_ASSERT_EQUAL_UINT32(1000, ota_selfcheck_clean_run_update(
+        1000, OTA_CLEAN_FRAME_VALID_SCREEN, 2000));
+    TEST_ASSERT_EQUAL_UINT32(1000, ota_selfcheck_clean_run_update(
+        1000, OTA_CLEAN_FRAME_TRANSPARENT, 2000));
+    TEST_ASSERT_EQUAL_UINT32(0, ota_selfcheck_clean_run_update(
+        1000, OTA_CLEAN_FRAME_BREAK, 2000));
+}
+
 void test_the_window_constants_match_the_spec_posture(void)
 {
     TEST_ASSERT_EQUAL_UINT(60000UL, OTA_SELFCHECK_SUSTAINED_MS);
@@ -94,6 +108,7 @@ int main(void)
     RUN_TEST(test_never_linked_or_no_line_yet_is_not_due);
     RUN_TEST(test_a_late_clean_run_needs_its_own_full_window);
     RUN_TEST(test_stale_stream_is_not_clean);
+    RUN_TEST(test_clean_run_transitions);
     RUN_TEST(test_the_window_constants_match_the_spec_posture);
     RUN_TEST(test_giveup_not_due_before_the_window_elapses);
     RUN_TEST(test_giveup_due_at_the_window);

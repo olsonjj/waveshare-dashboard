@@ -29,6 +29,15 @@
  * re-offers. Measured from the pump's first tick. */
 #define OTA_SELFCHECK_GIVEUP_MS 10UL * 60UL * 1000UL
 
+/* One frame's effect on the unbroken clean-screen run. Recognized OTA
+ * frames are transparent (the server interleaves them with screen
+ * state during an update); invalid/dropped frames break the run. */
+typedef enum {
+    OTA_CLEAN_FRAME_VALID_SCREEN = 0,
+    OTA_CLEAN_FRAME_TRANSPARENT,
+    OTA_CLEAN_FRAME_BREAK,
+} ota_clean_frame_t;
+
 /**
  * Whether a pending image has exhausted the give-up window; 0 for
  * first_pump_ms = pump has not run yet (never due).
@@ -43,10 +52,13 @@ bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms);
  *                      screen-state frames (0 = no run in progress). The
  *                      board glue (push_client.cpp) zeroes this whenever
  *                      a frame is rejected (schema, embedded NUL,
- *                      trailing data), an oversized frame is dropped, or
- *                      a blank newline arrives — the sustained window is
- *                      measured over an UNBROKEN clean run (spec-ota
- *                      story 23), so one invalid frame restarts it.
+ *                      trailing data), an oversized frame is dropped, a
+ *                      blank newline arrives, or an OTA frame is dropped
+ *                      (unknown op / malformed). Recognized OTA frames
+ *                      are transparent: they neither start nor break the
+ *                      screen-state run. The sustained window is measured
+ *                      over an UNBROKEN clean run (spec-ota story 23),
+ *                      so one invalid frame restarts it.
  *   last_valid_ms    — when the last contract-VALID v1 screen-state line
  *                      was processed (0 = none yet this link). The board
  *                      glue advances this only on frames
@@ -64,5 +76,12 @@ bool ota_selfcheck_giveup_due(uint32_t now_ms, uint32_t first_pump_ms);
  */
 bool ota_selfcheck_valid_due(uint32_t now_ms, uint32_t linked_since_ms,
                              uint32_t clean_since_ms, uint32_t last_valid_ms);
+
+/* Advance the clean-run start for one frame. A valid screen frame starts
+ * the run when none is active and preserves it otherwise; a transparent
+ * (valid OTA) frame leaves it unchanged; a break zeroes it. */
+uint32_t ota_selfcheck_clean_run_update(uint32_t clean_since_ms,
+                                        ota_clean_frame_t frame,
+                                        uint32_t now_ms);
 
 #endif /* OTA_SELFCHECK_H */
