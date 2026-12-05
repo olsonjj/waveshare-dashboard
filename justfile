@@ -43,6 +43,11 @@ test:
 test-fw:
     cd firmware && pio test -e native
 
+# Web unit-test seam (pure calendar helpers) — no Docker or build needed;
+# the full web suite (incl. these) runs via `cd web && npm test`.
+test-web:
+    cd web && node --test test/dates.test.ts
+
 # Build the board firmware.
 fw-build:
     cd firmware && pio run

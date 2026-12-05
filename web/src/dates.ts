@@ -16,28 +16,32 @@
 //  - The requested range uses the UTC "today", which is never behind
 //    the server's Pacific date, so a viewer in any timezone still
 //    includes the server's current day in [from, to]. Display anchors
-//    (“today”, best day/week) come from the payload, never the clock.
+//    ("today", best day/week) come from the payload, never the clock.
 export function fmtUtc(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
 }
 
+// Parse a "YYYY-MM-DD" string into a UTC Date (midnight UTC).
+export function parseUtcDate(date: string): Date {
+  return new Date(
+    Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10)),
+  )
+}
+
 // "YYYY-MM-DD" shifted by whole calendar days — no parsing, no local
 // time, no DST edge (24 h steps on the UTC timeline are exact).
 export function offsetDate(anchor: string, deltaDays: number): string {
-  const d = new Date(
-    Date.UTC(+anchor.slice(0, 4), +anchor.slice(5, 7) - 1, +anchor.slice(8, 10)),
-  )
+  const d = parseUtcDate(anchor)
   d.setUTCDate(d.getUTCDate() + deltaDays)
   return fmtUtc(d)
 }
 
 // Monday of the anchor's Mon–Sun week (device: local_date_offset).
-// Day-of-week is date-based, so UTC noon/UTC getters give the same
-// weekday the browser-local form used to — without touching local time.
+// Day-of-week is date-based, so UTC getters give the same weekday the
+// browser-local form used to — without touching local time.
 export function weekStartOf(date: string): string {
-  const utc = Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10))
-  const dow = new Date(utc).getUTCDay()
+  const dow = parseUtcDate(date).getUTCDay()
   const back = dow === 0 ? 6 : dow - 1
   return offsetDate(date, -back)
 }
