@@ -32,6 +32,7 @@
 #include "ota_board.h"               // pending-verify selfcheck pump
 #include "ota_receiver.h"            // in-session resume state for hello
 #include "ota_wire.h"                // ota-line dispatcher + reply formatting
+#include "push_framing.h"            // newline framing seam (pure, host-tested)
 
 /* ---------- constants ---------- */
 
@@ -53,9 +54,9 @@ static const uint32_t STREAM_STALE_MS = 15UL * 1000UL;
 static const TickType_t UI_LOCK_TIMEOUT = pdMS_TO_TICKS(5000);
 
 /* one JSON line per second (server/src/contract.rs); oversized lines
- * are dropped and logged */
+ * are dropped whole — the framing seam (push_framing.h) owns that
+ * policy, never the truncated contents */
 #define N_BUCKETS 96
-static const size_t LINE_BUF_LEN = 4096;   /* hist arrays: ~1.1-1.4 KB lines */
 
 /* ---------- state ---------- */
 
@@ -74,9 +75,18 @@ static uint32_t state_since_ms = 0;
 static uint32_t next_action_ms = 0;   /* backoff expiry / socket retry */
 static uint32_t wifi_fail_count = 0;
 static NetworkClient sock;
-static char line_buf[LINE_BUF_LEN];
-static size_t line_len = 0;
-static uint32_t last_line_ms = 0;   /* last complete line (staleness watchdog) */
+static push_line_frame_t s_frame;   /* newline framing: oversized lines are
+                                     * dropped whole, never truncated (see
+                                     * push_framing.h + test_push_framing) */
+/* Last complete line of ANY kind (even an oversized drop): proves the
+ * link is alive, nothing more. Feeds the staleness watchdog. */
+static uint32_t last_line_ms = 0;
+/* Last contract-VALID v1 screen-state line, advanced by process_line
+ * only after full deserialization + the "v":1 check pass. The OTA
+ * selfcheck must key on THIS, not last_line_ms: a stream of malformed
+ * or unknown-version lines keeps the link alive but proves nothing
+ * about a pending image's data path, so it must not validate one. */
+static uint32_t last_valid_screen_ms = 0;
 /* Cached endpoint "ip:port" of the LINKED socket, owned by the tick
  * (loop task): a UI-task remoteIP() probe would race the tick's
  * sock.stop()/connect(). Cleared whenever the state machine is not
@@ -181,6 +191,9 @@ static void process_line(char *line)
     doc.clear();
     DeserializationError err = deserializeJson(doc, line);
     if (err) {
+        /* JSON parse failure, unknown contract version, or a malformed
+         * ota op return below — none of them count as a valid
+         * screen-state frame for OTA self-validation */
         Serial.printf("[push] JSON parse failed: %s\n", err.c_str());
         return;
     }
@@ -240,6 +253,11 @@ static void process_line(char *line)
         for (int i = 0; i < n; i++) hist_weeks[i] = hwks[i] | (-1.0f);
     }
 
+    /* The line is COMPLETE and contract-VALID (v1 screen state, fully
+     * deserialized). Only this — never a merely complete frame, never
+     * a truncated drop — advances the timestamp a pending-verify image
+     * is validated against. */
+    last_valid_screen_ms = millis();
 
     char upd[16] = "--:--";
     if (epoch > 0) {
@@ -261,30 +279,6 @@ static void process_line(char *line)
     } else {
         Serial.println("[push] ui lock TIMEOUT - update skipped");
     }
-}
-
-/* feed one byte; a complete line is processed immediately */
-static void feed_byte(uint8_t c)
-{
-    if (c == '\n') {
-        /* clamp an oversized line's counter before the NUL write (the
-         * truncated line is dropped below anyway) */
-        if (line_len > LINE_BUF_LEN - 1) line_len = LINE_BUF_LEN - 1;
-        if (line_len > 0 && line_buf[line_len - 1] == '\r') line_len--;
-        line_buf[line_len] = '\0';
-        if (line_len > 0) process_line(line_buf);
-        last_line_ms = millis();   /* any complete line proves the stream is alive */
-        line_len = 0;
-        return;
-    }
-    if (line_len >= LINE_BUF_LEN - 1) {          /* oversized: drop the line */
-        if (line_len == LINE_BUF_LEN - 1)
-            Serial.printf("[push] line over %u B dropped\n",
-                          (unsigned)(LINE_BUF_LEN - 1));
-        line_len++;                              /* keep eating until '\n' */
-        return;
-    }
-    line_buf[line_len++] = (char)c;
 }
 
 /* ---------- link-state reporting (header NETWORK LOST pill) ---------- */
@@ -413,8 +407,9 @@ void push_client_tick(void)
             if (sock.connect(PUSH_SERVER_HOST, PUSH_SERVER_PORT)) {
                 Serial.println("[push] linked — reading 1 s push stream");
                 send_hello();   /* every (re)connect announces the build */
-                line_len = 0;
-                last_line_ms = millis();   /* grace period starts now */
+                push_framing_reset(&s_frame);
+                last_line_ms = millis();       /* link-liveness grace period */
+                last_valid_screen_ms = 0;      /* nothing proven this link */
                 snprintf(endpoint_cache, sizeof(endpoint_cache), "%s:%u",
                          sock.remoteIP().toString().c_str(),
                          (unsigned)PUSH_SERVER_PORT);
@@ -445,7 +440,22 @@ void push_client_tick(void)
         while (sock.available() > 0) {
             int c = sock.read();
             if (c < 0) break;
-            feed_byte((uint8_t)c);
+            switch (push_framing_feed(&s_frame, (uint8_t)c)) {
+            case PUSH_FRAMING_LINE:
+                process_line(s_frame.line);
+                last_line_ms = millis();   /* complete frame: link alive */
+                break;
+            case PUSH_FRAMING_OVERSIZED:
+                Serial.printf("[push] line over %u B dropped\n",
+                              (unsigned)(PUSH_FRAMING_MAX_LINE - 1));
+                last_line_ms = millis();   /* bytes prove the link, not validity */
+                break;
+            case PUSH_FRAMING_BLANK:
+                last_line_ms = millis();
+                break;
+            default:
+                break;
+            }
         }
         break;
     }
@@ -455,10 +465,11 @@ void push_client_tick(void)
 
     /* OTA pumps: stall clock first (its abort drops the update view on
      * this same pass), then the view, then the selfcheck — all RAM-flag
-     * early-outs when idle */
+     * early-outs when idle. The selfcheck keys on the last VALID
+     * screen-state line, never on raw link liveness. */
     ota_board_transfer_tick();
     report_ota_view();
-    ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_line_ms);
+    ota_board_selfcheck_tick(state == LINKED, state_since_ms, last_valid_screen_ms);
 
     /* reboot flag from the receiver's seam, after the done status went out */
     ota_board_reboot_pump();

@@ -476,7 +476,7 @@ static uint32_t s_selfcheck_first_tick_ms = 0;
 static bool s_selfcheck_giveup_done = false;
 
 void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
-                              uint32_t last_line_ms)
+                              uint32_t last_valid_screen_ms)
 {
     if (!s_pending_verify) return;
 
@@ -487,7 +487,7 @@ void ota_board_selfcheck_tick(bool linked, uint32_t linked_since_ms,
     /* success: clear the pending marker (state was VALID from install);
      * non-validation is caught by the give-up window / boot counter */
     if (linked &&
-        ota_selfcheck_valid_due(millis(), linked_since_ms, last_line_ms)) {
+        ota_selfcheck_valid_due(millis(), linked_since_ms, last_valid_screen_ms)) {
         if (!otadata_clear_pending_marker()) {
             Serial.println("[ota] pending-marker clear FAILED — logged "
                            "for the runbook; marker persists and the "
