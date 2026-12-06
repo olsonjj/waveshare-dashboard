@@ -193,7 +193,7 @@ function useDashboardData(): Load {
 
 function Pill(props: { text: string; className: string }) {
   return (
-    <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold tracking-wide ${props.className}`}>
+    <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold tracking-wide whitespace-nowrap ${props.className}`}>
       {props.text}
     </span>
   )
@@ -279,7 +279,7 @@ export default function Dashboard() {
     <div className="min-h-dvh bg-dash-bg text-dash-text" style={{ fontFamily: 'ui-sans-serif, system-ui, sans-serif' }}>
       <div className="mx-auto max-w-5xl px-4 py-6">
         {/* header: the two device tabs + LIVE / network pills */}
-        <header className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-dash-border bg-dash-panel-deep px-4 py-3">
+        <header className="mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg border border-dash-border bg-dash-panel-deep px-4 py-3">
           <div className="flex items-center gap-2">
             <TabButton text="SOLAR TELEMETRY" active={tab === 'solar'} onClick={() => setTab('solar')} />
             <TabButton text="HISTORY" active={tab === 'history'} onClick={() => setTab('history')} />
@@ -477,16 +477,16 @@ function HistoryPanel(props: { rows: HistoryBucketRow[]; anchor: string }) {
 
       {/* chart card + mode toggle */}
       <section className="mt-4 rounded-lg border border-dash-border bg-dash-panel p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
           <h2 className="text-xs font-semibold tracking-[0.18em] text-dash-text">
             {mode === 'daily' ? 'SOLAR GENERATION - 30 DAYS' : 'SOLAR GENERATION - 26 WEEKS'}
           </h2>
-          <div className="flex overflow-hidden rounded-md border border-dash-border text-[10px] font-semibold tracking-widest">
+          <div className="flex shrink-0 overflow-hidden rounded-md border border-dash-border text-[10px] font-semibold tracking-widest">
             {(['daily', 'weekly'] as const).map((m) => (
               <button
                 key={m}
                 onClick={() => setMode(m)}
-                className={`px-3 py-1.5 ${mode === m ? 'bg-dash-amber-tint text-dash-amber' : 'text-dash-dim hover:text-dash-text'}`}
+                className={`px-3 py-1.5 whitespace-nowrap ${mode === m ? 'bg-dash-amber-tint text-dash-amber' : 'text-dash-dim hover:text-dash-text'}`}
               >
                 {m.toUpperCase()}
               </button>
