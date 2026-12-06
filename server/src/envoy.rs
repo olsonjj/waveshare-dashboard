@@ -236,12 +236,18 @@ impl EnvoyClient {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("could not start /usr/bin/curl: {e}"))?;
-        child
+        let write_result = child
             .stdin
             .take()
             .expect("curl stdin is piped")
-            .write_all(config.as_bytes())
-            .map_err(|e| format!("could not write /usr/bin/curl config: {e}"))?;
+            .write_all(config.as_bytes());
+        if let Err(e) = write_result {
+            // Close stdin (already dropped), then make sure a failed write
+            // can't leave a running or zombie curl behind.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("could not write /usr/bin/curl config: {e}"));
+        }
         let output = child
             .wait_with_output()
             .map_err(|e| format!("could not wait for /usr/bin/curl: {e}"))?;
