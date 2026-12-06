@@ -82,6 +82,10 @@ Host service (macOS):
 gitignored and never committed. The service creates and maintains
 `server/data/solar.db` (today's buckets).
 
+On macOS, the Envoy poller retries through Apple's `/usr/bin/curl` if the
+system's Local Network filter blocks the server process (the token is
+passed to curl on stdin). reqwest remains the primary HTTP path.
+
 Board firmware:
 
     cp firmware/include/secrets_example.h firmware/include/secrets.h   # Wi-Fi + server IP
