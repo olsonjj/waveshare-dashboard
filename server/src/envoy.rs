@@ -59,7 +59,14 @@ pub fn parse_energy_json(body: &str) -> Result<EnvoyReading, String> {
 /// at the top-level error, so append the cause chain and, where we recognize
 /// the failure, a hint that points at the fix.
 fn describe_request_error(e: &reqwest::Error) -> String {
-    let mut out = format!("envoy request failed: {e}");
+    describe_error("envoy request failed", e)
+}
+
+/// `prefix` is the stage that failed ("envoy request failed" for connect/send,
+/// "envoy body read failed" for reading the response body), kept stable so
+/// existing log matches survive.
+fn describe_error(prefix: &str, e: &reqwest::Error) -> String {
+    let mut out = format!("{prefix}: {e}");
     let mut source = e.source();
     while let Some(cause) = source {
         out.push_str(&format!("\ncaused by: {cause}"));
@@ -105,10 +112,12 @@ fn errno_hint(errno: Option<i32>) -> Option<&'static str> {
         // EHOSTUNREACH is the Local Network TCC block's signature (it can
         // also be a genuine routing failure, so phrase the hint as a check).
         65 => Some(
-            "macOS is blocking local-network access for the app hosting this server \
-             (TCC \"Local Network\"). Check System Settings > Privacy & Security > \
-             Local Network; if the app is already allowed, toggle it off/on to rebuild \
-             the filter session, then restart the server.",
+            "cannot reach the Envoy: macOS's Local Network filter (TCC) is one \
+             possible cause, but a wrong gateway address or a broken network route \
+             looks the same. Check the Envoy host/IP and this Mac's network, then \
+             System Settings > Privacy & Security > Local Network; if the hosting \
+             app is already allowed, toggle it off/on to rebuild the filter session \
+             and restart the server.",
         ),
         51 => Some(
             "no route to the Envoy's LAN — check this Mac's Wi-Fi/Ethernet and that \
@@ -164,7 +173,7 @@ impl EnvoyClient {
         }
         let body = resp
             .text()
-            .map_err(|e| format!("envoy body read failed: {e}"))?;
+            .map_err(|e| describe_error("envoy body read failed", &e))?;
         parse_energy_json(&body)
     }
 }
@@ -233,6 +242,37 @@ mod tests {
         let msg = describe_request_error(&e);
         assert!(msg.starts_with("envoy request failed:"), "{msg}");
         assert!(msg.contains("\ncaused by:"), "{msg}");
+    }
+
+    #[test]
+    fn body_read_error_keeps_prefix_and_cause_chain() {
+        use std::io::{Read, Write};
+
+        // Serve a response whose Content-Length promises more than is sent,
+        // then close: reqwest's `.text()` fails while reading the body.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"production\":");
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().unwrap();
+        let e = resp
+            .text()
+            .expect_err("body is shorter than Content-Length");
+        let msg = describe_error("envoy body read failed", &e);
+        assert!(msg.starts_with("envoy body read failed:"), "{msg}");
+        assert!(msg.contains("\ncaused by:"), "{msg}");
+        server.join().unwrap();
     }
 }
 
