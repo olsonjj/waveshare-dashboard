@@ -135,11 +135,18 @@ fn main() {
         // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling
         let mut remote = RemotePusher::from_env();
         let interval = cfg.poll_interval_s.max(5);
+        let mut consecutive_failures: u32 = 0;
         std::thread::spawn(move || loop {
             let t0 = std::time::Instant::now();
             let mut prepared = None;
             match envoy.fetch() {
                 Ok(r) => {
+                    if consecutive_failures > 0 {
+                        println!(
+                            "[poll] recovered after {consecutive_failures} consecutive failed poll(s)"
+                        );
+                        consecutive_failures = 0;
+                    }
                     let now = now_epoch();
                     let lp = local_parts(now);
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,7 +188,22 @@ fn main() {
                         None
                     };
                 }
-                Err(e) => eprintln!("[poll] {e} — serving cached state"),
+                Err(e) => {
+                    consecutive_failures += 1;
+                    eprintln!(
+                        "[poll] Envoy poll failed — serving cached state \
+                         (consecutive failures: {consecutive_failures})"
+                    );
+                    for line in e.lines() {
+                        eprintln!("[poll]   {line}");
+                    }
+                    if consecutive_failures % 10 == 0 {
+                        eprintln!(
+                            "[poll] WARNING: {consecutive_failures} consecutive Envoy polls \
+                             failed; the board is still being served cached data"
+                        );
+                    }
+                }
             }
             if let (Some(rp), Some(prep)) = (remote.as_mut(), prepared.take()) {
                 // inline, bounded (~3 × 2 s worst case): runs on this poll
