@@ -665,6 +665,15 @@ mod tests {
                 }
                 let i = seen.fetch_add(1, Ordering::SeqCst);
                 let status = plan.get(i).copied().or_else(|| plan.last().copied()).unwrap_or(500);
+                // capture the posted body (headers + 4-byte CRLFCRLF split)
+                // before responding, so push() can't race the append.
+                let split = buf
+                    .windows(4)
+                    .position(|w| w == *b"\r\n\r\n")
+                    .unwrap_or(buf.len());
+                canned.lock().unwrap().push(
+                    String::from_utf8_lossy(&buf[split + 4..]).to_string(),
+                );
                 if status == 200 {
                     let _ = s.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -677,14 +686,6 @@ mod tests {
                         .as_bytes(),
                     );
                 }
-                // capture the posted body (headers + 4-byte CRLFCRLF split)
-                let split = buf
-                    .windows(4)
-                    .position(|w| w == *b"\r\n\r\n")
-                    .unwrap_or(buf.len());
-                canned.lock().unwrap().push(
-                    String::from_utf8_lossy(&buf[split + 4..]).to_string(),
-                );
             }
         });
         (format!("http://127.0.0.1:{port}"), bodies)
