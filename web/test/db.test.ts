@@ -1,13 +1,14 @@
-// db.test.ts — ticket-01 seams against a disposable Postgres (see test/run.sh):
+// db.test.ts — against a disposable Postgres (see test/run.sh):
 //   1. schema migration application (idempotent, exact shape)
-//   2. the health handler round-trip against that same database
+//   2. the DEEP DB-diagnostic health handler round-trip against that
+//      same database (GET /api/health/db backing)
 // (No POST /ingest or GET /history here — that is ticket 02's HTTP boundary.)
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import postgres from 'postgres'
 import { runMigrations } from '../db/migrate.ts'
 import { closeSql } from '../src/db.ts'
-import { healthReport, healthResponse } from '../src/health.ts'
+import { healthReport, healthResponse, liveHealth, liveHealthResponse } from '../src/health.ts'
 
 const url = process.env.DATABASE_URL
 if (!url) {
@@ -137,7 +138,7 @@ test('bucket_idx is constrained to 0..95 and day metadata is duplicate-free', as
   )
 })
 
-test('health handler confirms a live DB round-trip and counts rows', async () => {
+test('health handler confirms a live DB round-trip and counts rows (deep /api/health/db)', async () => {
   const report = await healthReport()
   if (!report.ok) throw new Error(`health report failed: ${report.error}`)
   assert.equal(report.db, 'reachable')
@@ -146,13 +147,31 @@ test('health handler confirms a live DB round-trip and counts rows', async () =>
   assert.equal(report.dayRows! >= 1, true)
 })
 
-test('health handler returns JSON over the response contract', async () => {
+test('deep health handler returns JSON over the response contract', async () => {
   const res = await healthResponse()
   assert.equal(res.status, 200)
   assert.match(res.headers.get('content-type') ?? '', /application\/json/)
   const body = (await res.json()) as { ok: boolean; db: string }
   assert.equal(body.ok, true)
   assert.equal(body.db, 'reachable')
+})
+
+test('shallow liveness is a constant 200 with no DB fields, DB env or not', async () => {
+  // pure shape: ok/service/uptimeSeconds/note, and NO db/row fields
+  assert.deepEqual(Object.keys(liveHealth()).sort(), ['note', 'ok', 'service', 'uptimeSeconds'])
+  const body = liveHealth()
+  assert.equal(body.ok, true)
+  assert.equal(body.service, 'solar-history')
+  assert.equal(typeof body.uptimeSeconds, 'number')
+  assert.match(body.note, /api\/health\/db/)
+
+  // the response contract: 200 + JSON, no DB resolution involved
+  const res = await liveHealthResponse()
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get('content-type') ?? '', /application\/json/)
+  const json = (await res.json()) as { ok: boolean; db?: string }
+  assert.equal(json.ok, true)
+  assert.equal(json.db, undefined, 'the shallow body must not carry DB state')
 })
 
 test('day metadata LEFT-JOIN query returns bucket rows with metadata (single query shape)', async () => {

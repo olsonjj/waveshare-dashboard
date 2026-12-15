@@ -816,3 +816,25 @@ remote HTTP push (`server/src/remote_push.rs`):
 - Env parsing is pure-and-tested (`push_interval_var`); set e.g.
   `export REMOTE_PUSH_INTERVAL_S=1800` alongside REMOTE_URL/PUSH_TOKEN (see
   `server/config.example.toml`).
+
+## 2026-12-14: two-tier health endpoints — GET /api/health is DB-free liveness, deep DB check moved to /api/health/db
+
+Same Neon idle-sleep motivation as the push-interval change: the deployed
+/uptime probe polls health frequently, and GET /api/health used to open a
+Postgres round-trip (reachability + history-table counts) on every check —
+waking the (sleeping) Neon compute each time, the exact cost the liveness
+check exists to avoid.
+
+- **GET /api/health** is now a shallow liveness response (`ok`, `service`,
+  `uptimeSeconds`, and a `note` pointing at the deep endpoint): constant 200,
+  never resolves DATABASE_URL/POSTGRES_URL, never opens a connection, never
+  queries — and stays 200 with the DB env entirely unset.
+- **GET /api/health/db** (new; `web/src/routes/api/health/db.ts`) is the deep
+  diagnostic, opt-in for humans/monitoring that actually need DB status; it
+  retains the old semantics verbatim — 200 with `bucketRows`/`dayRows` when
+  reachable, 503 `unconfigured` without DB env, 503 `unreachable` on failure.
+- `web/src/health.ts` now carries both handlers (`liveHealth`/`liveHealthResponse`
+  and the unchanged `healthReport`/`healthResponse`); `test/run.sh` asserts both
+  tiers against the built app — shallow (200, no `db` fields, with and without
+  DB env) and deep (real round-trip 200 + 503 unconfigured). Earlier NOTES
+  entries above record the old single-tier behavior and are left as history.
