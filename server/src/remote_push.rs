@@ -349,8 +349,10 @@ impl RemotePusher {
     /// snapshotted under the state lock; `None` when the SQLite save
     /// failed or the poll failed). `load_old` rebuilds a pending
     /// closeout day's FINAL SAVED state from SQLite (never the
-    /// already-rolled-over live state). Returns whether a push attempt
-    /// was recorded (success or failure).
+    /// already-rolled-over live state). Returns whether the push landed:
+    /// true only when a due attempt's POST succeeded — 3 failed attempts
+    /// (or a deferred/not-attempted cycle) return false.
+    ///
     ///
     /// Order of decisions:
     ///   1. arm: the last successful push predates the live day → a
