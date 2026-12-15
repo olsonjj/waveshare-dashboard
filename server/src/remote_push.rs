@@ -110,6 +110,18 @@ struct PushedDay {
     last_ts: i64,
 }
 
+impl PushedDay {
+    /// Whether `st`'s day identity + metadata (date, peak, last reading,
+    /// last timestamp) is unchanged from this snapshot — the metadata half
+    /// of the no-op decision (the rows half is the empty diff).
+    fn same_day_metadata(&self, st: &DayState) -> bool {
+        self.date == st.date
+            && self.peak_w == st.peak_w
+            && self.last_wh == st.last_wh
+            && self.last_ts == st.last_ts
+    }
+}
+
 /// What one poll cycle would push: the batch plus the snapshot to keep
 /// on success, and whether the batch is a NO-OP (nothing to send: zero
 /// changed bucket rows and day metadata identical to the last
@@ -240,12 +252,10 @@ impl RemotePusher {
         // A snapshot-less pusher or a fresh (rolled-over) date is never a
         // no-op, even with zero rows (the day row must still be created).
         let no_op = rows.is_empty()
-            && self.snapshot.as_ref().is_some_and(|p| {
-                p.date == st.date
-                    && p.peak_w == st.peak_w
-                    && p.last_wh == st.last_wh
-                    && p.last_ts == st.last_ts
-            });
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|p| p.same_day_metadata(st));
         Prepared {
             batch: IngestBatch {
                 v: 1,
@@ -284,12 +294,14 @@ impl RemotePusher {
         match self.last_attempt {
             None => true,
             Some(t) if t.elapsed() >= self.min_interval => true,
-            Some(_) => {
+            Some(t) => {
                 if !self.defer_logged {
                     self.defer_logged = true;
                     println!(
-                        "[remote] change pending — deferred {}s since the last push attempt \
-                         (REMOTE_PUSH_INTERVAL_S gating)",
+                        "[remote] change pending — push deferred until {}s have elapsed since \
+                         the last attempt ({}s so far; REMOTE_PUSH_INTERVAL_S = {}s)",
+                        self.min_interval.as_secs(),
+                        t.elapsed().as_secs(),
                         self.min_interval.as_secs()
                     );
                 }

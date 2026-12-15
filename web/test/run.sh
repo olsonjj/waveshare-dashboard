@@ -5,7 +5,8 @@
 # deep health-handler seam against it, then confirms the BUILT app
 # (`npm run build` output) serves GET /api/health as a DB-free liveness
 # probe (200 even with DB env unset) while GET /api/health/db keeps the
-# real DB round-trip, all over real HTTP, and runs the ticket-02
+# real DB round-trip plus its 503 branches (reachable / unreachable /
+# unconfigured), all over real HTTP, and runs the ticket-02
 # HTTP-boundary tests (POST /ingest + GET /history) against the same
 # built app + disposable DB.
 #
@@ -124,6 +125,30 @@ echo "ingest disabled without INGEST_TOKEN OK (503)"
 
 stop_server "$SERVER_PID"
 SERVER_PID=""
+
+echo "== built app with an unreachable DB URL: /api/health/db degrades to 503 (unreachable), /api/health stays 200 (DB-free liveness)"
+# port 9 (discard) with nothing listening → connect refused, deterministic
+PORT="$HTTP_PORT" DATABASE_URL="postgresql://postgres:test@localhost:9/unreachable" \
+  node .output/server/index.mjs >/tmp/wh-health-server-unreach.log 2>&1 &
+SERVER_PID=$!
+sleep 1
+for _ in $(seq 1 30); do
+  curl -s "$BASE/api/health" >/tmp/wh-health-unreach.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health-unreach.json && break
+  sleep 1
+done
+cat /tmp/wh-health-unreach.json
+# shallow liveness stays DB-independent: 200, no DB fields
+grep -q '"service": "solar-history"' /tmp/wh-health-unreach.json
+! grep -q '"db"' /tmp/wh-health-unreach.json
+STATUS_UNREACH_SHALLOW=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+[ "$STATUS_UNREACH_SHALLOW" = "200" ]
+# deep diagnostic hits the refused connection: 503 unreachable
+curl -s --max-time 30 "$BASE/api/health/db" >/tmp/wh-health-db-unreach.json
+cat /tmp/wh-health-db-unreach.json
+grep -q '"db": "unreachable"' /tmp/wh-health-db-unreach.json
+STATUS_UNREACH_DEEP=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health/db")
+[ "$STATUS_UNREACH_DEEP" = "503" ]
+echo "503 unreachable on the deep endpoint + 200 DB-free liveness OK"
 
 stop_server "$SERVER_PID"
 SERVER_PID=""
