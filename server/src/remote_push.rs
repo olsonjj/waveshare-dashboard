@@ -34,6 +34,29 @@
 //!     success, so whatever is skipped or fails is captured in full by
 //!     the next push — a manual `resync` remains the repair path of
 //!     last resort.
+//!
+//! Midnight closeout — the one place the gate could otherwise LOSE data:
+//! when a push is deferred (or fails) close to midnight, the 1 s board
+//! thread rolls the shared `DayState` to the new date, and a plain
+//! `prepare` of the rolled-over state would only ever offer the NEW day —
+//! the previous date's final saved rows/metadata would stay remote-less
+//! until a manual resync (Greptile P1 on the interval commit). So the
+//! poller's cycle entry, `push_cycle`, arms a closeout whenever the last
+//! successful push predates the live day, rebuilds the old day from its
+//! FINAL SAVED SQLite row (never the already-rolled-over live state),
+//! re-diffs it against the snapshot, and COMBINES it with the current
+//! cycle's batch into ONE ingest request (the contract's `rows`/`days`
+//! arrays already span dates), obeying the same interval gate with no
+//! bypass and no extra retry storm. Not-due closeouts stay pending and
+//! are rebuilt from SQLite each cycle; failed ones leave the snapshot
+//! (and the closeout) untouched, so the next due attempt carries the
+//! full old-day tail plus any current data. Boundary honestly stated:
+//! this covers the ordinary in-process rollover (one pending old day).
+//! A multi-day outage/restart spanning several midnights relies on the
+//! documented manual-resync posture — same as before this module gained
+//! the gate — with no NEW silent gap: at restart the snapshot is empty,
+//! so startup pushes the current day fresh exactly as it always has.
+//!
 //! The 60 s Envoy poll, the SQLite saves, and the 1 s board feed are
 //! untouched by this gating; only the remote HTTP pushes are.
 //! This is NOT the board push contract (`"v": 1` line protocol in
@@ -79,7 +102,8 @@ pub struct BucketRow {
 }
 
 /// One day's metadata (the `day` table's scalar columns, verbatim).
-#[derive(Debug, PartialEq, Serialize)]
+/// `Clone`: a combined closeout batch merges the live day's meta in.
+#[derive(Debug, PartialEq, Clone, Serialize)]
 pub struct DayMeta {
     pub date: String,
     /// Highest watts observed the day.
@@ -132,6 +156,9 @@ pub struct Prepared {
     batch: IngestBatch,
     pushed: PushedDay,
     no_op: bool,
+    /// Set on a combined closeout batch: a successful push settles the
+    /// pending closeout (its date is consumed with the snapshot move).
+    clears_closeout: bool,
 }
 
 impl Prepared {
@@ -146,6 +173,38 @@ impl Prepared {
     /// hold (no changed rows, unchanged day metadata, same date).
     pub fn is_no_op(&self) -> bool {
         self.no_op
+    }
+
+    /// Which day this batch's snapshot move lands on (the pushed state's
+    /// date) — the poller uses it to detect a midnight split.
+    fn pushed_date(&self) -> &str {
+        &self.pushed.date
+    }
+
+    /// Fold a closeout (previous date) into the cycle's current-day
+    /// batch: ONE ingest request — the contract's `rows`/`days` arrays
+    /// already span dates, the upsert keys on `(date, bucket_idx)`/date.
+    /// Closeout rows ride first; the snapshot on success becomes the
+    /// CURRENT day (the closeout settles and its date is consumed).
+    fn combined(closeout: Prepared, cur: Prepared) -> Prepared {
+        let cur_day = cur.batch.days[0].clone();
+        let mut rows = closeout.batch.rows;
+        rows.extend(cur.batch.rows);
+        let mut days = closeout.batch.days;
+        // The closeout is armed from the snapshot, the current day from
+        // the live state — different dates by construction; if a future
+        // change ever collides, the live day's (newer) metadata wins.
+        if days.last().map(|d| d.date.as_str()) == Some(cur_day.date.as_str()) {
+            *days.last_mut().expect("non-empty") = cur_day;
+        } else {
+            days.push(cur_day);
+        }
+        Prepared {
+            batch: IngestBatch { v: 1, rows, days },
+            pushed: cur.pushed,
+            no_op: false,
+            clears_closeout: true,
+        }
     }
 }
 
@@ -166,6 +225,10 @@ pub struct RemotePusher {
     /// One-time log flag: "change pending, deferred to the interval" —
     /// logged on the FIRST deferred cycle, not every 60 s poll.
     defer_logged: bool,
+    /// Pending midnight closeout: the date of the last SUCCESSFULLY
+    /// pushed day while the live state has already rolled past it (see
+    /// the module doc). Rebuilt from SQLite every cycle until settled.
+    closeout_date: Option<String>,
 }
 
 impl RemotePusher {
@@ -209,6 +272,7 @@ impl RemotePusher {
             min_interval,
             last_attempt: None,
             defer_logged: false,
+            closeout_date: None,
         }
     }
 
@@ -276,6 +340,105 @@ impl RemotePusher {
                 last_ts: st.last_ts,
             },
             no_op,
+            clears_closeout: false,
+        }
+    }
+
+    /// The poller's per-cycle remote step — the single call site in
+    /// main.rs. `prep` is this cycle's current-day batch (already
+    /// snapshotted under the state lock; `None` when the SQLite save
+    /// failed or the poll failed). `load_old` rebuilds a pending
+    /// closeout day's FINAL SAVED state from SQLite (never the
+    /// already-rolled-over live state). Returns whether a push attempt
+    /// was recorded (success or failure).
+    ///
+    /// Order of decisions:
+    ///   1. arm: the last successful push predates the live day → a
+    ///      midnight rollover split the pending tail across two dates
+    ///      (Greptile P1: without this the gate would permanently drop
+    ///      the old day's final rows);
+    ///   2. no closeout → the ordinary interval-gated path;
+    ///   3. a closeout whose rebuilt state matches the snapshot is a
+    ///      no-op — dropped WITHOUT consuming an attempt, the current
+    ///      day gates normally;
+    ///   4. a closeout not yet due stays pending (rebuilt next cycle —
+    ///      `load_old` is not even consulted) and sends nothing;
+    ///   5. a due closeout is COMBINED with the current-day batch into
+    ///      ONE ingest (see `combined`); a current-save failure does not
+    ///      block the already-saved old-day tail (it pushes alone);
+    ///   6. failure leaves the snapshot AND the closeout untouched, so
+    ///      the next due attempt re-diffs the full tail + current data.
+    ///
+    /// Boundary (honest, documented): a multi-day outage crossing several
+    /// midnights closes out only the last-pushed day; anything older
+    /// relies on the documented manual-resync posture — unchanged from
+    /// before the gate existed, and no NEW gap is introduced (at restart
+    /// the snapshot is empty, so startup pushes the current day fresh).
+    pub fn push_cycle(
+        &mut self,
+        prep: Option<Prepared>,
+        load_old: impl FnOnce(&str) -> Option<DayState>,
+    ) -> bool {
+        // 1) arm a closeout while the fresh current-day batch is in hand
+        if let Some(cur) = &prep {
+            if self.closeout_date.is_none() {
+                if let Some(p) = &self.snapshot {
+                    if p.date != cur.pushed_date() {
+                        println!(
+                            "[remote] midnight closeout armed for {} (live day is already {})",
+                            p.date, cur.pushed_date()
+                        );
+                        self.closeout_date = Some(p.date.clone());
+                    }
+                }
+            }
+        }
+        // 2) the ordinary path
+        let Some(date) = self.closeout_date.clone() else {
+            return self.gate_and_push(prep);
+        };
+        // missing/corrupt old row: refuse to block the current day forever
+        let Some(old) = load_old(&date) else {
+            eprintln!(
+                "[remote] closeout {date}: saved SQLite row missing or corrupt — dropping the \
+                 closeout so the current day is never blocked; a manual resync can backfill it"
+            );
+            self.closeout_date = None;
+            return self.gate_and_push(prep);
+        };
+        // 3) the snapshot still sits on `date`, so prepare() is a pure
+        // diff of the old day's FINAL saved state against the last push
+        let closeout = self.prepare(&old);
+        if closeout.is_no_op() {
+            println!(
+                "[remote] closeout {date}: final saved state matches the last push — dropped \
+                 without consuming an attempt; the current day continues normally"
+            );
+            self.closeout_date = None;
+            return self.gate_and_push(prep);
+        }
+        // 4) THE SAME gate — no closeout bypass, no retry storm. Not due →
+        // the closeout stays pending and is rebuilt from SQLite next cycle.
+        if !self.due(&closeout) {
+            return false;
+        }
+        // 5) one ingest request for both dates (2 when prep is None: the
+        // already-saved old-day tail still goes out on a save failure)
+        let combined = match prep {
+            Some(cur) => Prepared::combined(closeout, cur),
+            None => closeout,
+        };
+        // 6) push: on success the snapshot advances past the tail and the
+        // closeout settles (`clears_closeout`); on failure neither moves,
+        // so the next due attempt rebuilds the full old-day diff
+        self.push(&combined)
+    }
+
+    /// The plain no-closeout path: interval-gated push of the cycle.
+    fn gate_and_push(&mut self, prep: Option<Prepared>) -> bool {
+        match prep {
+            Some(p) if self.due(&p) => self.push(&p),
+            _ => false,
         }
     }
 
@@ -347,10 +510,14 @@ impl RemotePusher {
             {
                 Ok(resp) if resp.status().is_success() => {
                     self.snapshot = Some(prep.pushed.clone());
+                    if prep.clears_closeout {
+                        self.closeout_date = None;
+                    }
+                    let dates: Vec<&str> = prep.batch.days.iter().map(|d| d.date.as_str()).collect();
                     println!(
                         "[remote] pushed {} row(s) for {} ({attempt} attempt(s), {:?})",
                         prep.batch.rows.len(),
-                        prep.batch.days[0].date,
+                        dates.join("+"),
                         started.elapsed()
                     );
                     return true;
@@ -462,16 +629,23 @@ fn bucket_row(st: &DayState, i: usize) -> Option<BucketRow> {
 mod tests {
     use super::*;
 
-    /// An in-process HTTP peer answering 200 to every request (runs until
-    /// the test binary exits, like the integration fake's hung threads).
-    /// The ONLY way these tests advance a pusher's snapshot is a real
-    /// `push` — the spec keeps tests out of module internals (Testing
-    /// Decisions, spec-remote-history.md).
-    fn ok_remote() -> String {
+    /// An in-process HTTP peer (runs until the test binary exits, like
+    /// the integration fake's hung threads). Answers status[i] to
+    /// request i (the last status repeats), captures every request body,
+    /// and hands the bodies back through a shared `Arc<Mutex<Vec<String>>>`
+    /// for byte-level payload assertions. The ONLY way push tests advance
+    /// a snapshot is a real `push` — the spec keeps tests out of module
+    /// internals (Testing Decisions, spec-remote-history.md).
+    fn peer(statuses: &[u16]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let canned = bodies.clone();
+        let seen = AtomicUsize::new(0);
+        let plan: Vec<u16> = statuses.to_vec();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -487,11 +661,36 @@ mod tests {
                         break;
                     }
                 }
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let i = seen.fetch_add(1, Ordering::SeqCst);
+                let status = plan.get(i).copied().or_else(|| plan.last().copied()).unwrap_or(500);
+                if status == 200 {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                // capture the posted body (headers + 4-byte CRLFCRLF split)
+                let split = buf
+                    .windows(4)
+                    .position(|w| w == *b"\r\n\r\n")
+                    .unwrap_or(buf.len());
+                canned.lock().unwrap().push(
+                    String::from_utf8_lossy(&buf[split + 4..]).to_string(),
+                );
             }
         });
-        format!("http://127.0.0.1:{port}")
+        (format!("http://127.0.0.1:{port}"), bodies)
+    }
+
+    /// Always-200 peer (the historical helper; wrapper over `peer`).
+    fn ok_remote() -> String {
+        peer(&[200]).0
     }
 
     /// -1 = no Content-Length found (or no body pending); callers only
@@ -752,6 +951,215 @@ mod tests {
         // not — its next due batch is the FULL first-push diff
         assert!(pusher.snapshot.is_some());
         assert!(dead.snapshot.is_none());
+    }
+
+    /* ---- midnight closeout (review P1) ---- */
+
+    /// The old day's tail, rebuilder for the closeout's `load_old` seam:
+    /// what SQLite would hold as the FINAL saved state at that date.
+    fn tail_state(date: &str, kwh37: f32) -> DayState {
+        let mut st = day(date);
+        st.kwh[37] = kwh37;
+        st
+    }
+
+    fn body_of(bodies: &[String], i: usize) -> serde_json::Value {
+        serde_json::from_str(&bodies[i]).expect("pusher posts valid JSON")
+    }
+
+    /// THE bug (Greptile P1): a deferred tail close to midnight, then a
+    /// rollover — the gate must not drop the previous date's final saved
+    /// rows/metadata. The first DUE attempt after the rollover carries
+    /// BOTH dates in ONE ingest, and the snapshot advances only on
+    /// success. Pre-fix behavior (prepare-the-rolled-over-day only) would
+    /// send only the new date here.
+    #[test]
+    fn rollover_closeout_defers_then_combines_both_dates_when_due() {
+        let (url, bodies) = peer(&[200]);
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        // 23:00 — a push lands; the snapshot sits on the old date
+        let st1 = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st1)));
+        // 23:40 — the live partial mutates, but the interval defers the push
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(100));
+        // midnight — the 1 s board thread rolls the shared state over;
+        // the next poll prepares ONLY the new day (the old one is gone
+        // from the live state), so the closeout must come from SQLite
+        let new_day = day("2026-12-01");
+        let prep = pusher.prepare(&new_day);
+
+        // cycle 1 after rollover: NOT due → nothing is sent, and the
+        // closeout survives for the next cycle (rebuilt from SQLite then)
+        assert!(!pusher.push_cycle(Some(prep), |_| Some(tail_state("2026-11-30", 1.2))));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "deferred: no request");
+
+        // the interval elapses: the due attempt combines BOTH dates in
+        // ONE ingest — the old day's final tail plus the new day
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(
+            pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| {
+                Some(tail_state("2026-11-30", 1.2))
+            })
+        );
+        let vbodies = bodies.lock().unwrap();
+        assert_eq!(vbodies.len(), 2, "one combined ingest, no per-date storm");
+        let v = body_of(&vbodies, 1);
+        // rows keyed by BOTH dates: the old day's changed tail (bucket 37)
+        // diffed against the snapshot, plus the new day's full fresh set
+        let rows = v["rows"].as_array().unwrap();
+        let (old, new): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .partition(|r| r["date"] == "2026-11-30");
+        assert_eq!(old.len(), 1, "only the changed old tail row");
+        assert_eq!(old[0]["bucket_idx"], 37);
+        assert!((old[0]["kwh"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+        let mut new_idx: Vec<u8> = new.iter().map(|r| r["bucket_idx"].as_u64().unwrap() as u8).collect();
+        new_idx.sort_unstable();
+        assert_eq!(new_idx, vec![36, 37], "the new day is still sent");
+        assert!(new.iter().all(|r| r["date"] == "2026-12-01"));
+        // day metadata for BOTH dates
+        let days = v["days"].as_array().unwrap();
+        let mut ds: Vec<&str> = days.iter().map(|d| d["date"].as_str().unwrap()).collect();
+        ds.sort_unstable();
+        assert_eq!(ds, vec!["2026-11-30", "2026-12-01"]);
+        drop(vbodies);
+        // the closeout settled AND the snapshot moved to the new day:
+        // an unchanged repeat of the new day is a plain quiet no-op
+        assert!(pusher.prepare(&new_day).is_no_op());
+    }
+
+    /// A failed closeout push consumes the attempt (no per-poll retry
+    /// storm) but leaves the snapshot AND the pending closeout untouched —
+    /// the next due attempt re-diffs and retries the FULL old-day tail.
+    #[test]
+    fn failed_closeout_reconciles_at_the_next_due_attempt() {
+        // first push succeeds; the closeout attempt's 3 retries fail; recover
+        let (url, bodies) = peer(&[200, 500, 500, 500, 200]);
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        let st1 = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st1)));
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        let new_day = day("2026-12-01");
+        let prep = pusher.prepare(&new_day);
+
+        assert!(!pusher.push_cycle(Some(prep), |_| Some(tail_state("2026-11-30", 1.2))), "all 3 attempts fail");
+        assert_eq!(bodies.lock().unwrap().len(), 4, "3 bounded attempts, closeout UNSETTLED");
+        assert!(pusher.snapshot.is_some(), "snapshot unchanged from the last success");
+        assert_eq!(pusher.snapshot.as_ref().unwrap().date, "2026-11-30");
+
+        // the failed attempt consumed the interval: the next cycle defers
+        assert!(!pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| Some(tail_state("2026-11-30", 1.2))));
+        assert_eq!(bodies.lock().unwrap().len(), 4, "no per-poll retry storm");
+
+        // the next due attempt reconciles the full tail + the new day
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(
+            pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| {
+                Some(tail_state("2026-11-30", 1.2))
+            })
+        );
+        let v = body_of(&bodies.lock().unwrap(), 4);
+        let rows = v["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["date"] == "2026-11-30" && r["bucket_idx"] == 37));
+        assert!(rows.iter().all(|r| r["date"] == "2026-12-01" || (r["date"] == "2026-11-30" && r["bucket_idx"] == 37)));
+        assert!(pusher.prepare(&new_day).is_no_op(), "settled on success");
+    }
+
+    /// An unchanged old tail (the snapshot already holds the old day's
+    /// final state) is a no-op closeout: dropped WITHOUT consuming an
+    /// attempt and without blocking the new day, which gates normally.
+    #[test]
+    fn unchanged_old_tail_is_a_no_op_closeout() {
+        let (url, bodies) = peer(&[200]);
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        // the last successful push IS the old day's final state
+        let st1 = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st1)));
+        let new_day = day("2026-12-01");
+        let prep = pusher.prepare(&new_day);
+
+        // cycle 1: closeout armed then found identical → dropped; the
+        // new-day batch is still inside its interval → deferred, no request
+        assert!(!pusher.push_cycle(Some(prep), |_| Some(day("2026-11-30"))));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "no-request no-op closeout");
+
+        // cycle 2, due: the new day pushes ALONE (no stale old-day rows)
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| Some(day("2026-11-30"))));
+        let v = body_of(&bodies.lock().unwrap(), 1);
+        assert!(v["rows"].as_array().unwrap().iter().all(|r| r["date"] == "2026-12-01"));
+        assert_eq!(v["days"][0]["date"], "2026-12-01");
+    }
+
+    /// A current-day SQLite save failure must not block the already-saved
+    /// old-day closeout: an earlier cycle armed the closeout (save ok,
+    /// gate deferred), then a `prep: None` cycle pushes the tail alone
+    /// when due; the snapshot advances only on success, and the next due
+    /// cycle lets the new day push normally.
+    #[test]
+    fn save_failure_does_not_block_the_saved_closeout() {
+        let (url, bodies) = peer(&[200, 200]);
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        let st1 = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st1)));
+        let new_day = day("2026-12-01");
+
+        // earlier cycle: save succeeded, closeout armed, gate defers
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| {
+            Some(tail_state("2026-11-30", 1.2))
+        }));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "deferred: no request");
+
+        // THIS cycle's save fails (prep = None) but the interval is due:
+        // the already-saved tail still goes out, alone
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(pusher.push_cycle(None, |_| Some(tail_state("2026-11-30", 1.2))));
+        let v = body_of(&bodies.lock().unwrap(), 1);
+        assert!(v["rows"].as_array().unwrap().iter().all(|r| r["date"] == "2026-11-30"));
+        assert_eq!(v["days"][0]["date"], "2026-11-30");
+        assert_eq!(
+            pusher.snapshot.as_ref().unwrap().date,
+            "2026-11-30",
+            "snapshot back on the settled old day"
+        );
+
+        // next cycle (NOT due): the re-armed closeout finds the tail
+        // already pushed = no-op → dropped, nothing sent, no attempt
+        pusher.last_attempt = Some(Instant::now());
+        assert!(!pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| {
+            Some(tail_state("2026-11-30", 1.2))
+        }));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        // and when due, the new day pushes normally (closeout is gone)
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(pusher.push_cycle(Some(pusher.prepare(&new_day)), |_| {
+            Some(tail_state("2026-11-30", 1.2))
+        }));
+        let v = body_of(&bodies.lock().unwrap(), 2);
+        assert!(v["rows"].as_array().unwrap().iter().all(|r| r["date"] == "2026-12-01"));
+    }
+
+    /// A missing/corrupt old row drops the closeout with a clear log and
+    /// never blocks the current day: the due push carries the new day alone.
+    #[test]
+    fn missing_saved_row_drops_the_closeout_without_blocking_the_current_day() {
+        let (url, bodies) = peer(&[200]);
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        let st1 = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st1)));
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        let new_day = day("2026-12-01");
+        let mut saw_date = None;
+        assert!(pusher.push_cycle(Some(pusher.prepare(&new_day)), |d| {
+            saw_date = Some(d.to_string());
+            None // the row is missing/corrupt
+        }));
+        assert_eq!(saw_date.as_deref(), Some("2026-11-30"), "the closeout asks for the OLD date");
+        let v = body_of(&bodies.lock().unwrap(), 1);
+        assert!(v["rows"].as_array().unwrap().iter().all(|r| r["date"] == "2026-12-01"));
+        // the closeout is gone: the next unchanged cycle is a plain no-op
+        assert!(pusher.prepare(&new_day).is_no_op());
     }
 
     #[test]

@@ -816,6 +816,15 @@ remote HTTP push (`server/src/remote_push.rs`):
 - Env parsing is pure-and-tested (`push_interval_var`); set e.g.
   `export REMOTE_PUSH_INTERVAL_S=1800` alongside REMOTE_URL/PUSH_TOKEN (see
   `server/config.example.toml`).
+- **Midnight closeout (follow-up fix)**: the gate itself briefly had a
+  data-loss corner — a deferred tail close to midnight plus the 1 s thread's
+  rollover would make the next due attempt prepare only the NEW date. The
+  poller now arms a closeout whenever the last successful push predates the
+  live day, rebuilds the old day from its FINAL saved SQLite row, re-diffs
+  it against the snapshot, and combines it with the current day into ONE
+  ingest when due — same interval gate, no bypass; not-due closeouts stay
+  pending and rebuild each cycle; failures reconcile at the next due
+  attempt. Multi-day outage gaps still belong to manual `resync` (documented).
 
 ## 2026-12-14: two-tier health endpoints — GET /api/health is DB-free liveness, deep DB check moved to /api/health/db
 

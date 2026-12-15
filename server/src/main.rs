@@ -208,18 +208,20 @@ fn main() {
                     }
                 }
             }
-            if let (Some(rp), Some(prep)) = (remote.as_mut(), prepared.take()) {
-                // Gate BEFORE the (inline, bounded ~3 × 2 s worst-case) push:
-                // no-op batches are skipped outright, and any change is at
-                // most ONE push attempt per REMOTE_PUSH_INTERVAL_S (default
-                // 30 min; failures count as the attempt and reconcile at the
-                // next interval from the unchanged snapshot). Runs on this
-                // poll thread, never holding the state lock the board feed
-                // needs; the 60 s poll, SQLite saves, and board feed are
-                // otherwise untouched by the gating.
-                if rp.due(&prep) {
-                    rp.push(&prep);
-                }
+            if let Some(rp) = remote.as_mut() {
+                // The cycle's full remote step (see remote_push.rs): the
+                // current-day batch rides in (None when the SQLite save
+                // failed); a pending midnight closeout — armed whenever the
+                // last successful push predates the live day — is rebuilt
+                // from the old day's FINAL SAVED SQLite row here, obeying
+                // the SAME interval gate and combined into ONE ingest with
+                // the current day when due, so the gate can never silently
+                // drop the previous date's final rows (review P1).
+                let prep = prepared.take();
+                rp.push_cycle(prep, |date| {
+                    let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+                    store::load_today(&c, date)
+                });
             }
             let spent = t0.elapsed();
             if spent < Duration::from_secs(interval) {
