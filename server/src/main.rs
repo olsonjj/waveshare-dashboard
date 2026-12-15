@@ -132,7 +132,10 @@ fn main() {
         let conn = conn.clone();
         let envoy = EnvoyClient::new(&cfg.envoy_host, &cfg.envoy_token);
         // remote-history pusher: env-configured (specs/spec-remote-history.md);
-        // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling
+        // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling;
+        // optional REMOTE_PUSH_INTERVAL_S (default 1800 s) spaces out push ATTEMPTS
+        // so quiet periods let the remote's Neon Postgres sleep (its free tier
+        // suspends compute after ~5 idle minutes and CU-hours are finite)
         let mut remote = RemotePusher::from_env();
         let interval = cfg.poll_interval_s.max(5);
         let mut consecutive_failures: u32 = 0;
@@ -206,9 +209,17 @@ fn main() {
                 }
             }
             if let (Some(rp), Some(prep)) = (remote.as_mut(), prepared.take()) {
-                // inline, bounded (~3 × 2 s worst case): runs on this poll
-                // thread, never holding the state lock the board feed needs
-                rp.push(&prep);
+                // Gate BEFORE the (inline, bounded ~3 × 2 s worst-case) push:
+                // no-op batches are skipped outright, and any change is at
+                // most ONE push attempt per REMOTE_PUSH_INTERVAL_S (default
+                // 30 min; failures count as the attempt and reconcile at the
+                // next interval from the unchanged snapshot). Runs on this
+                // poll thread, never holding the state lock the board feed
+                // needs; the 60 s poll, SQLite saves, and board feed are
+                // otherwise untouched by the gating.
+                if rp.due(&prep) {
+                    rp.push(&prep);
+                }
             }
             let spent = t0.elapsed();
             if spent < Duration::from_secs(interval) {

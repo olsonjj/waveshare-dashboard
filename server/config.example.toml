@@ -62,3 +62,14 @@ backoff_s = 3600
 # the board feed are otherwise identical.
 #   export REMOTE_URL="https://<project>.vercel.app"
 #   export PUSH_TOKEN="<long random secret>"
+#
+# Optional: REMOTE_PUSH_INTERVAL_S — the minimum gap between remote push
+# ATTEMPTS, in seconds (default 1800 = 30 min; floor 60). The first push
+# after startup is immediate. Batches with nothing new (no changed bucket
+# rows and no changed day metadata since the last successful push) are
+# skipped entirely, so quiet periods let the remote's Neon Postgres sleep
+# (free-tier compute suspends after ~5 idle minutes and every HTTP push
+# wakes it). Failed attempts consume the interval too — a down remote is
+# reconciled at the next interval from the unchanged snapshot, not retried
+# every poll. `just resync` is unaffected (it pushes on demand).
+#   export REMOTE_PUSH_INTERVAL_S=1800

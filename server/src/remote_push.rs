@@ -16,8 +16,26 @@
 //! are the host-local "YYYY-MM-DD" consumed and sent verbatim, never
 //! re-derived.
 //!
-//! Config: env-only (REMOTE_URL, PUSH_TOKEN). Unset/partial config =
-//! disabled with a one-time log; poll behavior is otherwise identical.
+//! Config: env-only (REMOTE_URL, PUSH_TOKEN, REMOTE_PUSH_INTERVAL_S).
+//! Unset/partial config = disabled with a one-time log; poll behavior is
+//! otherwise identical.
+//!
+//! Push pacing (the Neon free-tier CU-hours posture): the remote's
+//! Postgres (Neon) sleeps after ~5 idle minutes and every /ingest POST
+//! wakes it, so pushes are gated twice:
+//!   * interval — at most one push ATTEMPT per REMOTE_PUSH_INTERVAL_S
+//!     (default 30 min): the first push after startup is immediate, and
+//!     a FAILED attempt counts, so a down remote reconciles at the next
+//!     interval instead of retrying every 60 s poll cycle; and
+//!   * no-op — a batch with no changed bucket rows AND no changed day
+//!     metadata since the last successful push is skipped entirely
+//!     (the old metadata-only duplicate upsert kept the DB awake), so
+//!     quiet periods let Neon sleep. The snapshot only advances on
+//!     success, so whatever is skipped or fails is captured in full by
+//!     the next push — a manual `resync` remains the repair path of
+//!     last resort.
+//! The 60 s Envoy poll, the SQLite saves, and the 1 s board feed are
+//! untouched by this gating; only the remote HTTP pushes are.
 //! This is NOT the board push contract (`"v": 1` line protocol in
 //! push.rs); it merely versions this HTTP payload shape.
 
@@ -31,10 +49,21 @@ pub const INGEST_PATH: &str = "/ingest";
 
 /// Bounded inline retry: 3 attempts with a per-attempt (connect+total)
 /// timeout of ~2 s, then give up for the cycle — a hung remote costs at
-/// most ~6-7 s, and the next poll cycle retries.
+/// most ~6-7 s, and the next poll cycle retries (once the push interval
+/// allows a new attempt — see `RemotePusher::due`).
 const PUSH_ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Default minimum gap between remote push attempts, seconds: 30 minutes
+/// (`REMOTE_PUSH_INTERVAL_S`). Chosen so quiet periods outlast Neon's ~5
+/// idle-minute compute sleep while keeping the remote at most ~30 min
+/// stale after a change.
+pub const DEFAULT_PUSH_INTERVAL_S: u64 = 1800;
+/// Interval floor, seconds: the steady-state 60 s poll cycle. A 0 or
+/// sub-minute value would push every poll and defeat the idle-sleep
+/// posture, so it is clamped (with a warning) instead of honored.
+pub const MIN_PUSH_INTERVAL_S: u64 = 60;
 
 /// One expanded bucket row: the `day` table's 96-slot series unpacked.
 #[derive(Debug, PartialEq, Serialize)]
@@ -82,11 +111,15 @@ struct PushedDay {
 }
 
 /// What one poll cycle would push: the batch plus the snapshot to keep
-/// on success. `prepare` runs under the state lock; `push` runs after it
-/// is released.
+/// on success, and whether the batch is a NO-OP (nothing to send: zero
+/// changed bucket rows and day metadata identical to the last
+/// successfully pushed snapshot — the interval gate skips these without
+/// recording an attempt). `prepare` runs under the state lock; `push`
+/// runs after it is released.
 pub struct Prepared {
     batch: IngestBatch,
     pushed: PushedDay,
+    no_op: bool,
 }
 
 impl Prepared {
@@ -95,6 +128,12 @@ impl Prepared {
     /// pusher's own `IngestBatch` — never re-serialized elsewhere.
     pub fn batch(&self) -> &IngestBatch {
         &self.batch
+    }
+
+    /// Whether this batch carries nothing the remote does not already
+    /// hold (no changed rows, unchanged day metadata, same date).
+    pub fn is_no_op(&self) -> bool {
+        self.no_op
     }
 }
 
@@ -105,20 +144,46 @@ pub struct RemotePusher {
     base_url: String,
     token: String,
     snapshot: Option<PushedDay>,
+    /// Minimum gap (env REMOTE_PUSH_INTERVAL_S) between push ATTEMPTS,
+    /// successful or not — failed attempts count, so a down remote is
+    /// retried at the next interval, not every poll cycle.
+    min_interval: Duration,
+    /// When the last push attempt was made (None = never, i.e. the first
+    /// push after startup is immediate).
+    last_attempt: Option<Instant>,
+    /// One-time log flag: "change pending, deferred to the interval" —
+    /// logged on the FIRST deferred cycle, not every 60 s poll.
+    defer_logged: bool,
 }
 
 impl RemotePusher {
-    /// Config from env: REMOTE_URL (remote base URL) and PUSH_TOKEN.
-    /// Unset or partially set = `None` (disabled), logged once — run
+    /// Config from env: REMOTE_URL (remote base URL), PUSH_TOKEN, and
+    /// the optional REMOTE_PUSH_INTERVAL_S gap between pushes. Unset or
+    /// partially set URL/token = `None` (disabled), logged once — run
     /// locally with zero setup and identical poll behavior.
     pub fn from_env() -> Option<RemotePusher> {
-        from_vars(std::env::var("REMOTE_URL").ok(), std::env::var("PUSH_TOKEN").ok())
+        from_vars(
+            std::env::var("REMOTE_URL").ok(),
+            std::env::var("PUSH_TOKEN").ok(),
+            std::env::var("REMOTE_PUSH_INTERVAL_S").ok().as_deref(),
+        )
     }
 
     /// The enabled constructor: real HTTP with the bounded-attempt
-    /// timeouts. `new`-via-env is the only production path; tests build
-    /// it directly against a fake remote.
+    /// timeouts and the DEFAULT push interval (the env override only
+    /// enters through `from_env`). `new`-via-env is the only production
+    /// path; tests build it directly against a fake remote.
     pub fn new(base_url: &str, token: &str) -> RemotePusher {
+        RemotePusher::new_with_interval(
+            base_url,
+            token,
+            Duration::from_secs(DEFAULT_PUSH_INTERVAL_S),
+        )
+    }
+
+    /// `new` with an explicit minimum push interval (production: the
+    /// parsed REMOTE_PUSH_INTERVAL_S; tests: controlled values).
+    pub fn new_with_interval(base_url: &str, token: &str, min_interval: Duration) -> RemotePusher {
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(ATTEMPT_TIMEOUT)
             .timeout(ATTEMPT_TIMEOUT)
@@ -129,6 +194,9 @@ impl RemotePusher {
             base_url: base_url.trim_end_matches('/').to_string(),
             token: token.to_string(),
             snapshot: None,
+            min_interval,
+            last_attempt: None,
+            defer_logged: false,
         }
     }
 
@@ -167,6 +235,17 @@ impl RemotePusher {
     /// The single `Prepared` construction: one `IngestBatch` (one shape
     /// for push and resync) plus the snapshot to advance on success.
     fn prepared(&self, st: &DayState, rows: Vec<BucketRow>) -> Prepared {
+        // No-op = nothing new for the remote: zero changed rows AND day
+        // metadata identical to the last successful push of the SAME day.
+        // A snapshot-less pusher or a fresh (rolled-over) date is never a
+        // no-op, even with zero rows (the day row must still be created).
+        let no_op = rows.is_empty()
+            && self.snapshot.as_ref().is_some_and(|p| {
+                p.date == st.date
+                    && p.peak_w == st.peak_w
+                    && p.last_wh == st.last_wh
+                    && p.last_ts == st.last_ts
+            });
         Prepared {
             batch: IngestBatch {
                 v: 1,
@@ -186,15 +265,52 @@ impl RemotePusher {
                 last_wh: st.last_wh,
                 last_ts: st.last_ts,
             },
+            no_op,
+        }
+    }
+
+    /// Whether this cycle should attempt the push now (the caller still
+    /// decides nothing else — on `true` it calls `push`, which records
+    /// the attempt either way). Gating rules:
+    ///   * a no-op batch is never due (and never records an attempt);
+    ///   * the first non-no-op batch after startup IS (immediate);
+    ///   * otherwise at most one attempt per `min_interval` — a failed
+    ///     push counts, so the (snapshot-backed, full-diff) reconciliation
+    ///     happens at the next interval, not on every poll cycle.
+    pub fn due(&mut self, prep: &Prepared) -> bool {
+        if prep.is_no_op() {
+            return false;
+        }
+        match self.last_attempt {
+            None => true,
+            Some(t) if t.elapsed() >= self.min_interval => true,
+            Some(_) => {
+                if !self.defer_logged {
+                    self.defer_logged = true;
+                    println!(
+                        "[remote] change pending — deferred {}s since the last push attempt \
+                         (REMOTE_PUSH_INTERVAL_S gating)",
+                        self.min_interval.as_secs()
+                    );
+                }
+                false
+            }
         }
     }
 
     /// POST the batch to `{REMOTE_URL}/ingest` with the bearer token;
     /// inline bounded retry (PUSH_ATTEMPTS × ATTEMPT_TIMEOUT), then give
-    /// up for the cycle with a warning — the next cycle re-diffs (the
-    /// snapshot only advances on success) and tries again. Returns
-    /// whether the push landed.
+    /// up for the cycle with a warning — the next ATTEMPT happens once the
+    /// push interval allows (see `due`), and re-diffs from the unchanged
+    /// snapshot (which only advances on success), reconciling everything
+    /// the failed push missed. Returns whether the push landed.
+    ///
+    /// Recording the attempt time happens before the first try: a failed
+    /// push consumes the interval window exactly like a successful one,
+    /// so a down remote never produces a per-poll retry storm.
     pub fn push(&mut self, prep: &Prepared) -> bool {
+        self.last_attempt = Some(Instant::now());
+        self.defer_logged = false;
         let url = format!("{}{}", self.base_url, INGEST_PATH);
         let body = match serde_json::to_string(&prep.batch) {
             Ok(b) => b,
@@ -241,9 +357,17 @@ impl RemotePusher {
 
 /// The disable/set decision, injectable so tests never touch process
 /// env. Both vars set = enabled; otherwise disabled with a one-time log.
-fn from_vars(url: Option<String>, token: Option<String>) -> Option<RemotePusher> {
+fn from_vars(
+    url: Option<String>,
+    token: Option<String>,
+    interval: Option<&str>,
+) -> Option<RemotePusher> {
     match (url, token) {
-        (Some(u), Some(t)) => Some(RemotePusher::new(u.trim(), t.trim())),
+        (Some(u), Some(t)) => Some(RemotePusher::new_with_interval(
+            u.trim(),
+            t.trim(),
+            push_interval_var(interval),
+        )),
         (None, None) => {
             println!("[remote] REMOTE_URL/PUSH_TOKEN unset — remote history push disabled");
             None
@@ -253,6 +377,41 @@ fn from_vars(url: Option<String>, token: Option<String>) -> Option<RemotePusher>
                 "[remote] REMOTE_URL and PUSH_TOKEN must both be set — remote history push disabled"
             );
             None
+        }
+    }
+}
+
+/// The REMOTE_PUSH_INTERVAL_S decision, injectable so tests never touch
+/// process env: unset = the 30-minute default; parse failure = the
+/// default with a warning; values under the 60 s poll floor are clamped
+/// up with a warning (0 would push every poll and keep the remote
+/// Postgres permanently awake).
+fn push_interval_var(raw: Option<&str>) -> Duration {
+    let default = Duration::from_secs(DEFAULT_PUSH_INTERVAL_S);
+    let Some(raw) = raw else { return default };
+    let raw = raw.trim();
+    match raw.parse::<u64>() {
+        Ok(0) => {
+            eprintln!(
+                "[remote] REMOTE_PUSH_INTERVAL_S=0 would push every poll — clamped to \
+                 {MIN_PUSH_INTERVAL_S}s"
+            );
+            Duration::from_secs(MIN_PUSH_INTERVAL_S)
+        }
+        Ok(secs) if secs < MIN_PUSH_INTERVAL_S => {
+            eprintln!(
+                "[remote] REMOTE_PUSH_INTERVAL_S={secs} is under the {MIN_PUSH_INTERVAL_S}s poll \
+                 floor — clamped to {MIN_PUSH_INTERVAL_S}s"
+            );
+            Duration::from_secs(MIN_PUSH_INTERVAL_S)
+        }
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            eprintln!(
+                "[remote] REMOTE_PUSH_INTERVAL_S={raw:?} is not an unsigned seconds integer — \
+                 using the {DEFAULT_PUSH_INTERVAL_S}s default"
+            );
+            default
         }
     }
 }
@@ -360,10 +519,55 @@ mod tests {
     fn config_logic_covers_unset_partial_and_set() {
         let u = Some("http://example.invalid".to_string());
         let t = Some("t".to_string());
-        assert!(from_vars(None, None).is_none());
-        assert!(from_vars(None.clone(), t.clone()).is_none());
-        assert!(from_vars(u.clone(), None).is_none());
-        assert!(from_vars(u, t).is_some());
+        assert!(from_vars(None, None, None).is_none());
+        assert!(from_vars(None.clone(), t.clone(), None).is_none());
+        assert!(from_vars(u.clone(), None, None).is_none());
+        assert!(from_vars(u, t, None).is_some());
+    }
+
+    /// Interval parsing (pure, from_vars-style): unset → the 30-min
+    /// default, integers pass through, garbage → the default with a
+    /// warning, sub-minute values clamp up to the 60 s poll floor.
+    #[test]
+    fn push_interval_var_covers_default_parse_and_clamp() {
+        let d = |s| Duration::from_secs(s);
+        // unset = the documented default (30 minutes)
+        assert_eq!(push_interval_var(None), d(DEFAULT_PUSH_INTERVAL_S));
+        assert_eq!(push_interval_var(Some("")), d(DEFAULT_PUSH_INTERVAL_S));
+        // parseable values pass through verbatim (including large ones)
+        assert_eq!(push_interval_var(Some("900")), d(900));
+        assert_eq!(push_interval_var(Some(" 3600 ")), d(3600));
+        // sub-floor values clamp UP to the 60 s poll floor (0 would push
+        // every poll and keep the remote Postgres permanently awake)
+        assert_eq!(push_interval_var(Some("1")), d(MIN_PUSH_INTERVAL_S));
+        assert_eq!(push_interval_var(Some("0")), d(MIN_PUSH_INTERVAL_S));
+        assert_eq!(push_interval_var(Some("59")), d(MIN_PUSH_INTERVAL_S));
+        assert_eq!(push_interval_var(Some("60")), d(60), "the floor itself passes through");
+        // garbage = the default (never a hard failure: the pusher keeps
+        // working with the documented posture)
+        for junk in ["abc", "-60", "30.5", "1e3"] {
+            assert_eq!(
+                push_interval_var(Some(junk)),
+                d(DEFAULT_PUSH_INTERVAL_S),
+                "{junk}"
+            );
+        }
+    }
+
+    /// from_vars threads the interval through: an enabled pusher carries
+    /// the parsed value (checked via the gate's due/not-due behavior).
+    #[test]
+    fn from_vars_builds_the_pusher_with_the_parsed_interval() {
+        let u = Some("http://example.invalid".to_string());
+        let t = Some("t".to_string());
+        let mut pusher = from_vars(u.clone(), t.clone(), Some("900")).unwrap();
+        let st = day("2026-11-30");
+        let prep = pusher.prepare(&st);
+        assert!(pusher.due(&prep), "no attempt yet → due");
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(899));
+        assert!(!pusher.due(&prep), "899s < 900s interval → not due");
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(900));
+        assert!(pusher.due(&prep), "interval elapsed → due");
     }
 
     #[test]
@@ -422,6 +626,120 @@ mod tests {
         assert_eq!(idxs, vec![36, 37]);
         assert!(prep.batch.rows.iter().all(|r| r.date == "2026-12-01"));
         assert_eq!(prep.batch.days[0].date, "2026-12-01");
+    }
+
+    /* ---- push interval gating (Neon idle-sleep posture) ---- */
+
+    /// No-op detection: after a successful push, the unchanged day
+    /// prepares a batch flagged no-op (0 rows AND unchanged metadata);
+    /// any changed bucket row or any day-metadata change unflags it; a
+    /// fresh (rolled-over) date is never a no-op even with zero rows.
+    #[test]
+    fn no_op_detection_covers_rows_metadata_and_rollover() {
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new(&url, "t");
+        let st = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st)));
+
+        // exactly the pushed state again → no-op
+        assert!(pusher.prepare(&st).is_no_op());
+
+        let peak_before = st.peak_w;
+
+        // a changed bucket row → NOT a no-op (rows non-empty)
+        let mut st2 = day("2026-11-30");
+        st2.kwh[37] = 1.2;
+        // mirror the pushed state's metadata so ONLY the row differs
+        st2.peak_w = peak_before;
+        st2.last_wh = st.last_wh;
+        st2.last_ts = st.last_ts;
+        let prep = pusher.prepare(&st2);
+        assert!(!prep.is_no_op());
+        assert_eq!(prep.batch().rows.len(), 1);
+
+        // metadata change with zero changed rows (f32-quantized kWh was
+        // unchanged but the peak rose) → NOT a no-op: metadata-only batch
+        let mut st3 = day("2026-11-30");
+        st3.peak_w = peak_before + 10;
+        st3.last_wh = st.last_wh;
+        st3.last_ts = st.last_ts;
+        let prep = pusher.prepare(&st3);
+        assert!(!prep.is_no_op(), "changed day metadata is not a no-op");
+        assert!(prep.batch().rows.is_empty(), "…and rides as metadata-only");
+        assert_eq!(prep.batch().days[0].peak_w, peak_before + 10);
+
+        // rollover to a data-less new day: 0 rows but a NEW date → never
+        // a no-op (the remote's history_day row must still be created)
+        let rolled = DayState::new("2026-12-01");
+        let prep = pusher.prepare(&rolled);
+        assert!(prep.batch().rows.is_empty());
+        assert!(!prep.is_no_op(), "fresh date is never a no-op");
+        assert_eq!(prep.batch().days[0].date, "2026-12-01");
+    }
+
+    /// Gating: first attempt after startup is immediate; an attempt
+    /// (success OR failure) suppresses subsequent attempts until the
+    /// interval elapses; no-ops are never due and never consume the
+    /// interval window.
+    #[test]
+    fn gate_covers_first_push_interval_and_noop_suppression() {
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        let st = day("2026-11-30");
+        let prep = pusher.prepare(&st);
+        assert!(pusher.due(&prep), "first push after startup is immediate");
+        assert!(pusher.push(&prep), "the due push lands");
+
+        // the attempt was recorded: due → not due inside the window
+        assert!(!pusher.due(&prep), "within the interval: not due");
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1799));
+        assert!(!pusher.due(&prep), "1 s short of the interval: not due");
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1800));
+        assert!(pusher.due(&prep), "interval elapsed: due again");
+
+        // an unchanged day (a real no-op batch) is never due, and does
+        // not count as an attempt nor reset the window: the next real
+        // change stays deferred with the same remaining window
+        pusher.last_attempt = Some(Instant::now());
+        assert!(!pusher.due(&pusher.prepare(&st)), "no-op never due");
+        let mut st2 = st;
+        st2.kwh[37] = 2.0;
+        let prep2 = pusher.prepare(&st2);
+        assert!(
+            !pusher.due(&prep2),
+            "changed batch inside the window is deferred, not dropped"
+        );
+
+        // snapshot did not move: the next due batch carries the full diff
+        pusher.last_attempt = Some(Instant::now() - Duration::from_secs(1801));
+        assert!(pusher.due(&prep2));
+        let idxs: Vec<u8> = prep2.batch().rows.iter().map(|r| r.bucket_idx).collect();
+        assert_eq!(idxs, vec![37], "full diff preserved across the deferral");
+    }
+
+    /// Failed pushes advance the interval timer (push records the attempt
+    /// before the first try), so a down remote is retried at the next
+    /// interval, not on every poll cycle: a failed push against a dead
+    /// peer still records the attempt, and (unlike the failed pusher) a
+    /// successful pusher's snapshot advanced.
+    #[test]
+    fn failed_push_counts_as_the_attempt_and_reconciles_later() {
+        let url = ok_remote();
+        let mut pusher = RemotePusher::new_with_interval(&url, "t", Duration::from_secs(1800));
+        let st = day("2026-11-30");
+        assert!(pusher.push(&pusher.prepare(&st)), "the first push lands");
+
+        // point at a dead port: the push fails, but records the attempt
+        let mut dead =
+            RemotePusher::new_with_interval("http://127.0.0.1:1", "t", Duration::from_secs(1800));
+        let attempt_before = dead.last_attempt;
+        assert!(!dead.push(&dead.prepare(&st)), "dead remote: push fails");
+        assert_ne!(dead.last_attempt, attempt_before, "failure still records the attempt");
+
+        // the succeeded pusher's snapshot advanced; the failed one's did
+        // not — its next due batch is the FULL first-push diff
+        assert!(pusher.snapshot.is_some());
+        assert!(dead.snapshot.is_none());
     }
 
     #[test]

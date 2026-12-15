@@ -792,3 +792,27 @@ local-vs-remote diff checklist passed day-for-day.
   `solar_history.json.tmp` write failure) while its in-memory 1 s feed
   continues fine. Candidate cleanup: kill the stale process (the board
   now feeds from the Rust server on :8421 directly) — owner's call.
+
+## 2026-12-14: Neon idle-sleep posture — push interval + no-op suppression on the remote pusher
+
+Free-tier Neon budgets 100 CU-hours/month and suspends compute when exhausted;
+it sleeps after ~5 idle minutes — and the old pusher POSTed `/ingest` every
+successful 60 s poll (even the metadata-only duplicate upsert an unchanged day
+produced), keeping the DB awake around the clock. The pusher now gates the
+remote HTTP push (`server/src/remote_push.rs`):
+
+- **`REMOTE_PUSH_INTERVAL_S`** (optional env; default 1800 = 30 min, floor 60):
+  at most one push ATTEMPT per interval. The first push after startup remains
+  immediate. A FAILED attempt consumes the interval too (no per-poll retry
+  storms against a down remote); since the snapshot only advances on success,
+  the next due attempt re-diffs and reconciles everything the failed push
+  missed — `resync` stays the manual repair path.
+- **No-op suppression**: a batch with no changed bucket rows AND no changed day
+  metadata since the last successful push is skipped without recording an
+  attempt (the fresh-date rollover batch is never a no-op, even with 0 rows, so
+  `history_day` still gets its row). Quiet periods now let Neon sleep.
+- The 60 s Envoy poll, local SQLite saves, the 1 s board feed, and `resync`
+  are untouched — only the remote HTTP pushes are gated.
+- Env parsing is pure-and-tested (`push_interval_var`); set e.g.
+  `export REMOTE_PUSH_INTERVAL_S=1800` alongside REMOTE_URL/PUSH_TOKEN (see
+  `server/config.example.toml`).
