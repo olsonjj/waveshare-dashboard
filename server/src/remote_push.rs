@@ -62,6 +62,7 @@
 //! This is NOT the board push contract (`"v": 1` line protocol in
 //! push.rs); it merely versions this HTTP payload shape.
 
+use std::error::Error as _;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -77,6 +78,27 @@ pub const INGEST_PATH: &str = "/ingest";
 const PUSH_ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// reqwest's top-level Display is often just "error sending request for url";
+/// append the source chain so a failure says whether it was DNS, connect,
+/// TLS, or the 2 s timeout that fired.
+fn describe_send_error(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        out.push_str(&format!("\n  caused by: {cause}"));
+        source = cause.source();
+    }
+    let kind = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else {
+        "request"
+    };
+    out.push_str(&format!("\n  kind: {kind}"));
+    out
+}
 
 /// Default minimum gap between remote push attempts, seconds: 30 minutes
 /// (`REMOTE_PUSH_INTERVAL_S`). Chosen so quiet periods outlast Neon's ~5
@@ -525,7 +547,7 @@ impl RemotePusher {
                     return true;
                 }
                 Ok(resp) => err = format!("HTTP {}", resp.status()),
-                Err(e) => err = e.to_string(),
+                Err(e) => err = describe_send_error(&e),
             }
             eprintln!("[remote] push attempt {attempt}/{PUSH_ATTEMPTS} failed: {err}");
         }
@@ -630,6 +652,27 @@ fn bucket_row(st: &DayState, i: usize) -> Option<BucketRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_error_keeps_the_cause_chain() {
+        // A dropped localhost listener gives a deterministic connect error
+        // without touching the external network.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let e = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .expect_err("nothing is listening on the dropped port");
+        let msg = describe_send_error(&e);
+        assert!(msg.contains("error sending request"), "{msg}");
+        assert!(msg.contains("\n  caused by:"), "{msg}");
+        assert!(msg.contains("\n  kind: connect"), "{msg}");
+    }
 
     /// An in-process HTTP peer (runs until the test binary exits, like
     /// the integration fake's hung threads). Answers status[i] to
