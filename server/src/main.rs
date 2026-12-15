@@ -132,7 +132,10 @@ fn main() {
         let conn = conn.clone();
         let envoy = EnvoyClient::new(&cfg.envoy_host, &cfg.envoy_token);
         // remote-history pusher: env-configured (specs/spec-remote-history.md);
-        // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling
+        // unset REMOTE_URL/PUSH_TOKEN = disabled (one-time log), identical polling;
+        // optional REMOTE_PUSH_INTERVAL_S (default 1800 s) spaces out push ATTEMPTS
+        // so quiet periods let the remote's Neon Postgres sleep (its free tier
+        // suspends compute after ~5 idle minutes and CU-hours are finite)
         let mut remote = RemotePusher::from_env();
         let interval = cfg.poll_interval_s.max(5);
         let mut consecutive_failures: u32 = 0;
@@ -205,10 +208,20 @@ fn main() {
                     }
                 }
             }
-            if let (Some(rp), Some(prep)) = (remote.as_mut(), prepared.take()) {
-                // inline, bounded (~3 × 2 s worst case): runs on this poll
-                // thread, never holding the state lock the board feed needs
-                rp.push(&prep);
+            if let Some(rp) = remote.as_mut() {
+                // The cycle's full remote step (see remote_push.rs): the
+                // current-day batch rides in (None when the SQLite save
+                // failed); a pending midnight closeout — armed whenever the
+                // last successful push predates the live day — is rebuilt
+                // from the old day's FINAL SAVED SQLite row here, obeying
+                // the SAME interval gate and combined into ONE ingest with
+                // the current day when due, so the gate can never silently
+                // drop the previous date's final rows (review P1).
+                let prep = prepared.take();
+                rp.push_cycle(prep, |date| {
+                    let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+                    store::load_today(&c, date)
+                });
             }
             let spent = t0.elapsed();
             if spent < Duration::from_secs(interval) {

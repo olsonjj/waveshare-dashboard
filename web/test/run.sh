@@ -2,10 +2,13 @@
 # run.sh — test entry. First the pure seams that need no services
 # (calendar helpers, test/dates.test.ts), then boots a disposable
 # Postgres (Docker), runs the history schema migration seam and the
-# health-handler seam against it, then confirms the BUILT app (`npm run
-# build` output) serves GET /api/health round-tripping that database
-# over real HTTP, and runs the ticket-02 HTTP-boundary tests (POST
-# /ingest + GET /history) against the same built app + disposable DB.
+# deep health-handler seam against it, then confirms the BUILT app
+# (`npm run build` output) serves GET /api/health as a DB-free liveness
+# probe (200 even with DB env unset) while GET /api/health/db keeps the
+# real DB round-trip plus its 503 branches (reachable / unreachable /
+# unconfigured), all over real HTTP, and runs the ticket-02
+# HTTP-boundary tests (POST /ingest + GET /history) against the same
+# built app + disposable DB.
 #
 # Skipped cleanly (exit 0) when Docker is unavailable — the PR records it.
 set -euo pipefail
@@ -71,13 +74,13 @@ if lsof -i :"$HTTP_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 npm run build
 
-echo "== seam tests (migration application + health handler vs disposable DB)"
+echo "== seam tests (migration application + deep health handler vs disposable DB)"
 node --test test/db.test.ts
 
 echo "== migrate CLI: second run is a no-op (up to date)"
 node db/migrate.ts | grep -q 'up to date'
 
-echo "== built app: GET /api/health round-trips the DB over HTTP"
+echo "== built app: GET /api/health liveness (DB-free) + GET /api/health/db deep round-trip over HTTP"
 PORT="$HTTP_PORT" DATABASE_URL="$DATABASE_URL" INGEST_TOKEN=testtoken node .output/server/index.mjs >/tmp/wh-health-server.log 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 30); do
@@ -85,9 +88,20 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 cat /tmp/wh-health.json
+# shallow: constant 200 liveness, and NO DB fields in the body
 grep -q '"ok": true' /tmp/wh-health.json
-grep -q '"db": "reachable"' /tmp/wh-health.json
-echo "built app health route OK"
+grep -q '"service": "solar-history"' /tmp/wh-health.json
+! grep -q '"db"' /tmp/wh-health.json
+STATUS_SHALLOW=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+[ "$STATUS_SHALLOW" = "200" ]
+# deep: the real DB round-trip lives at /api/health/db
+curl -s "$BASE/api/health/db" >/tmp/wh-health-db.json
+cat /tmp/wh-health-db.json
+grep -q '"ok": true' /tmp/wh-health-db.json
+grep -q '"db": "reachable"' /tmp/wh-health-db.json
+STATUS_DEEP=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health/db")
+[ "$STATUS_DEEP" = "200" ]
+echo "built app two-tier health routes OK"
 
 echo "== built app: ticket-02 HTTP boundary (POST /ingest + GET /history) vs disposable DB"
 TEST_BASE_URL="$BASE" TEST_INGEST_TOKEN=testtoken node --test test/api.test.ts
@@ -112,7 +126,34 @@ echo "ingest disabled without INGEST_TOKEN OK (503)"
 stop_server "$SERVER_PID"
 SERVER_PID=""
 
-echo "== built app without DB config: health route degrades to 503 (unconfigured, no fake data)"
+echo "== built app with an unreachable DB URL: /api/health/db degrades to 503 (unreachable), /api/health stays 200 (DB-free liveness)"
+# port 9 (discard) with nothing listening → connect refused, deterministic
+PORT="$HTTP_PORT" DATABASE_URL="postgresql://postgres:test@localhost:9/unreachable" \
+  node .output/server/index.mjs >/tmp/wh-health-server-unreach.log 2>&1 &
+SERVER_PID=$!
+sleep 1
+for _ in $(seq 1 30); do
+  curl -s "$BASE/api/health" >/tmp/wh-health-unreach.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health-unreach.json && break
+  sleep 1
+done
+cat /tmp/wh-health-unreach.json
+# shallow liveness stays DB-independent: 200, no DB fields
+grep -q '"service": "solar-history"' /tmp/wh-health-unreach.json
+! grep -q '"db"' /tmp/wh-health-unreach.json
+STATUS_UNREACH_SHALLOW=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+[ "$STATUS_UNREACH_SHALLOW" = "200" ]
+# deep diagnostic hits the refused connection: 503 unreachable
+curl -s --max-time 30 "$BASE/api/health/db" >/tmp/wh-health-db-unreach.json
+cat /tmp/wh-health-db-unreach.json
+grep -q '"db": "unreachable"' /tmp/wh-health-db-unreach.json
+STATUS_UNREACH_DEEP=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health/db")
+[ "$STATUS_UNREACH_DEEP" = "503" ]
+echo "503 unreachable on the deep endpoint + 200 DB-free liveness OK"
+
+stop_server "$SERVER_PID"
+SERVER_PID=""
+
+echo "== built app without DB config: /api/health stays 200 (DB-free liveness), /api/health/db degrades to 503 (unconfigured, no fake data)"
 env -u DATABASE_URL -u POSTGRES_URL PORT="$HTTP_PORT" node .output/server/index.mjs >/tmp/wh-health-server-nodb.log 2>&1 &
 SERVER_PID=$!
 sleep 1
@@ -120,7 +161,15 @@ for _ in $(seq 1 30); do
   curl -s "$BASE/api/health" >/tmp/wh-health-nodb.json 2>/dev/null && grep -q '"ok"' /tmp/wh-health-nodb.json && break
   sleep 1
 done
-STATUS_NO_DB=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
-grep -q '"db": "unconfigured"' /tmp/wh-health-nodb.json
-[ "$STATUS_NO_DB" = "503" ]
-echo "503 unconfigured OK"
+cat /tmp/wh-health-nodb.json
+# shallow liveness is fully DB-independent: still 200, no DB fields
+STATUS_NO_DB_SHALLOW=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health")
+grep -q '"service": "solar-history"' /tmp/wh-health-nodb.json
+! grep -q '"db"' /tmp/wh-health-nodb.json
+[ "$STATUS_NO_DB_SHALLOW" = "200" ]
+# deep diagnostic keeps the unconfigured 503 semantics
+curl -s "$BASE/api/health/db" >/tmp/wh-health-db-nodb.json
+grep -q '"db": "unconfigured"' /tmp/wh-health-db-nodb.json
+STATUS_NO_DB_DEEP=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/health/db")
+[ "$STATUS_NO_DB_DEEP" = "503" ]
+echo "503 unconfigured on the deep endpoint + 200 DB-free liveness OK"

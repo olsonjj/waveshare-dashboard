@@ -792,3 +792,58 @@ local-vs-remote diff checklist passed day-for-day.
   `solar_history.json.tmp` write failure) while its in-memory 1 s feed
   continues fine. Candidate cleanup: kill the stale process (the board
   now feeds from the Rust server on :8421 directly) — owner's call.
+
+## 2026-12-14: Neon idle-sleep posture — push interval + no-op suppression on the remote pusher
+
+Free-tier Neon budgets 100 CU-hours/month and suspends compute when exhausted;
+it sleeps after ~5 idle minutes — and the old pusher POSTed `/ingest` every
+successful 60 s poll (even the metadata-only duplicate upsert an unchanged day
+produced), keeping the DB awake around the clock. The pusher now gates the
+remote HTTP push (`server/src/remote_push.rs`):
+
+- **`REMOTE_PUSH_INTERVAL_S`** (optional env; default 1800 = 30 min, floor 60):
+  at most one push ATTEMPT per interval. The first push after startup remains
+  immediate. A FAILED attempt consumes the interval too (no per-poll retry
+  storms against a down remote); since the snapshot only advances on success,
+  the next due attempt re-diffs and reconciles everything the failed push
+  missed — `resync` stays the manual repair path.
+- **No-op suppression**: a batch with no changed bucket rows AND no changed day
+  metadata since the last successful push is skipped without recording an
+  attempt (the fresh-date rollover batch is never a no-op, even with 0 rows, so
+  `history_day` still gets its row). Quiet periods now let Neon sleep.
+- The 60 s Envoy poll, local SQLite saves, the 1 s board feed, and `resync`
+  are untouched — only the remote HTTP pushes are gated.
+- Env parsing is pure-and-tested (`push_interval_var`); set e.g.
+  `export REMOTE_PUSH_INTERVAL_S=1800` alongside REMOTE_URL/PUSH_TOKEN (see
+  `server/config.example.toml`).
+- **Midnight closeout (follow-up fix)**: the gate itself briefly had a
+  data-loss corner — a deferred tail close to midnight plus the 1 s thread's
+  rollover would make the next due attempt prepare only the NEW date. The
+  poller now arms a closeout whenever the last successful push predates the
+  live day, rebuilds the old day from its FINAL saved SQLite row, re-diffs
+  it against the snapshot, and combines it with the current day into ONE
+  ingest when due — same interval gate, no bypass; not-due closeouts stay
+  pending and rebuild each cycle; failures reconcile at the next due
+  attempt. Multi-day outage gaps still belong to manual `resync` (documented).
+
+## 2026-12-14: two-tier health endpoints — GET /api/health is DB-free liveness, deep DB check moved to /api/health/db
+
+Same Neon idle-sleep motivation as the push-interval change: the deployed
+/uptime probe polls health frequently, and GET /api/health used to open a
+Postgres round-trip (reachability + history-table counts) on every check —
+waking the (sleeping) Neon compute each time, the exact cost the liveness
+check exists to avoid.
+
+- **GET /api/health** is now a shallow liveness response (`ok`, `service`,
+  `uptimeSeconds`, and a `note` pointing at the deep endpoint): constant 200,
+  never resolves DATABASE_URL/POSTGRES_URL, never opens a connection, never
+  queries — and stays 200 with the DB env entirely unset.
+- **GET /api/health/db** (new; `web/src/routes/api/health/db.ts`) is the deep
+  diagnostic, opt-in for humans/monitoring that actually need DB status; it
+  retains the old semantics verbatim — 200 with `bucketRows`/`dayRows` when
+  reachable, 503 `unconfigured` without DB env, 503 `unreachable` on failure.
+- `web/src/health.ts` now carries both handlers (`liveHealth`/`liveHealthResponse`
+  and the unchanged `healthReport`/`healthResponse`); `test/run.sh` asserts both
+  tiers against the built app — shallow (200, no `db` fields, with and without
+  DB env) and deep (real round-trip 200 + 503 unconfigured). Earlier NOTES
+  entries above record the old single-tier behavior and are left as history.
