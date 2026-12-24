@@ -8,6 +8,9 @@
 set dotenv-load := true
 
 repo_root := justfile_directory()
+# Export so recipes can quote this as a shell value; paths may contain spaces,
+# ampersands, or other shell/XML metacharacters.
+export SOLAR_REPO_ROOT := repo_root
 service_label := "com.johnolson.waveshare-solar"
 service_plist := env_var("HOME") + "/Library/LaunchAgents/" + service_label + ".plist"
 
@@ -44,8 +47,11 @@ build-release:
 service-install: build-release service-stop
     @mkdir -p server/data/logs "$HOME/Library/LaunchAgents"
     @chmod +x scripts/solar-service.sh
-    @sed 's|@REPO_ROOT@|{{repo_root}}|g' \
-        launchd/{{service_label}}.plist.in > "{{service_plist}}"
+    @cp launchd/{{service_label}}.plist.in "{{service_plist}}"
+    @plutil -replace ProgramArguments.0 -string "$SOLAR_REPO_ROOT/scripts/solar-service.sh" "{{service_plist}}"
+    @plutil -replace WorkingDirectory -string "$SOLAR_REPO_ROOT/server" "{{service_plist}}"
+    @plutil -replace StandardOutPath -string "$SOLAR_REPO_ROOT/server/data/logs/server.out.log" "{{service_plist}}"
+    @plutil -replace StandardErrorPath -string "$SOLAR_REPO_ROOT/server/data/logs/server.err.log" "{{service_plist}}"
     @plutil -lint "{{service_plist}}"
     @launchctl bootstrap "gui/$(id -u)" "{{service_plist}}"
     @echo "[service] started — logs: just logs"
