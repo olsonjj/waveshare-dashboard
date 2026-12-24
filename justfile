@@ -7,11 +7,17 @@
 # complete launch posture.
 set dotenv-load := true
 
-# Run the push server (Ctrl-C to stop). Requires server/config.toml.
+repo_root := justfile_directory()
+service_label := "com.johnolson.waveshare-solar"
+service_plist := env_var("HOME") + "/Library/LaunchAgents/" + service_label + ".plist"
+
+# Run the push server in the foreground for development (Ctrl-C to stop).
+# Stops the launchd service first so the two never share SQLite or the TCP
+# listen port. Requires server/config.toml.
 # With root .env present, the remote-history pusher is live; without it,
 # the pusher logs "remote history push disabled" and everything else is
 # unaffected (board serving, OTA, SQLite).
-run:
+run: service-stop
     @sh -c '[ -f .env ] || echo "[just] no root .env — remote-history pusher will stay disabled (see justfile header)"'
     cd server && cargo run
 
@@ -32,6 +38,52 @@ build:
 # Release-build the server.
 build-release:
     cd server && cargo build --release
+
+# Install (or reinstall) the macOS LaunchAgent and start it. The release
+# binary is rebuilt first so the service never runs stale code by accident.
+service-install: build-release service-stop
+    @mkdir -p server/data/logs "$HOME/Library/LaunchAgents"
+    @chmod +x scripts/solar-service.sh
+    @sed 's|@REPO_ROOT@|{{repo_root}}|g' \
+        launchd/{{service_label}}.plist.in > "{{service_plist}}"
+    @plutil -lint "{{service_plist}}"
+    @launchctl bootstrap "gui/$(id -u)" "{{service_plist}}"
+    @echo "[service] started — logs: just logs"
+
+# Start the installed service (no-op if it is already running).
+service-start:
+    @test -f "{{service_plist}}" || { \
+        echo "[service] not installed — run: just service-install" >&2; exit 1; }
+    @if ! launchctl print "gui/$(id -u)/{{service_label}}" >/dev/null 2>&1; then \
+        launchctl bootstrap "gui/$(id -u)" "{{service_plist}}"; \
+    elif launchctl print "gui/$(id -u)/{{service_label}}" | grep -q "state = running"; then \
+        echo "[service] already running"; \
+    else \
+        launchctl kickstart "gui/$(id -u)/{{service_label}}"; \
+    fi
+
+# Stop and unload the service for this login session. Idempotent; the plist
+# remains installed and the service returns at the next login.
+service-stop:
+    @launchctl bootout "gui/$(id -u)/{{service_label}}" 2>/dev/null || true
+
+# Restart the installed service (starts it if currently stopped).
+service-restart: service-stop service-start
+
+# Show launchd's state, pid, and exit information for the service.
+service-status:
+    @launchctl print "gui/$(id -u)/{{service_label}}"
+
+# Stop the service and remove its installed plist.
+service-uninstall: service-stop
+    @rm -f "{{service_plist}}"
+    @echo "[service] uninstalled"
+
+# Watch the launchd service logs. Ctrl-C stops tail, not the service.
+logs:
+    @mkdir -p server/data/logs
+    @touch server/data/logs/server.out.log server/data/logs/server.err.log
+    @tail -n 200 -F server/data/logs/server.out.log server/data/logs/server.err.log
 
 # Rust unit + integration tests (bucket accumulator, contract, Envoy
 # parser, SQLite store, socket pusher).
