@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.johnolson.waveshare-solar</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@REPO_ROOT@/scripts/solar-service.sh</string>
+    </array>
+
+    <!-- config.toml and data/solar.db are resolved relative to server/. -->
+    <key>WorkingDirectory</key>
+    <string>@REPO_ROOT@/server</string>
+
+    <!-- Start at login and restart the server if it exits. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>@REPO_ROOT@/server/data/logs/server.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@REPO_ROOT@/server/data/logs/server.err.log</string>
+</dict>
+</plist>

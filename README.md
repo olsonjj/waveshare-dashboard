@@ -56,6 +56,9 @@ server/             Rust push service (`just run`)
 ├── config.example.toml   template for the gitignored config.toml
 └── data/           solar.db — today's buckets (gitignored runtime state)
 
+scripts/            launchd service launcher (loads root .env)
+launchd/            LaunchAgent plist template (macOS background service)
+
 firmware/            PlatformIO project for the board
 ├── platformio.ini   board config: 16 MB flash, OPI PSRAM, 921600-baud console
 ├── src/             application: main.cpp, dashboard_ui.cpp (renderer),
@@ -76,11 +79,24 @@ Host service (macOS):
     cargo --version || rustup default stable
     cd server
     cp config.example.toml config.toml    # fill in envoy_host + envoy_token
-    cd .. && just run                     # Ctrl-C to stop
+    cd .. && just run                     # foreground development; Ctrl-C to stop
 
 `server/config.toml` carries the Envoy host + bearer token — it is
 gitignored and never committed. The service creates and maintains
 `server/data/solar.db` (today's buckets).
+
+For a long-running background service on macOS:
+
+    just service-install   # build release, install LaunchAgent, start now
+    just logs              # follow stdout/stderr; Ctrl-C stops tail only
+    just service-status    # launchd state + pid
+
+The agent lives at `~/Library/LaunchAgents/` and starts the server at login,
+restarting it if it exits. Logs are `server/data/logs/server.out.log` and
+`server.err.log`. Use `just service-stop` / `just service-start` to pause and
+resume it, or `just service-uninstall` to remove it. `just run` stops the
+background service first, so the two never compete for SQLite or the listen
+port; run `just service-start` when you return to background operation.
 
 On macOS, the Envoy poller retries through Apple's `/usr/bin/curl` if the
 system's Local Network filter blocks the server process (the token is
