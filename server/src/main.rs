@@ -18,6 +18,7 @@ use chrono::NaiveDate;
 
 use solar_push_server::buckets::{self, DayState};
 use solar_push_server::clock::local_parts;
+use solar_push_server::{elogln, logln};
 use solar_push_server::config;
 use solar_push_server::envoy::EnvoyClient;
 use solar_push_server::ota::{OtaMode, OtaParams};
@@ -53,7 +54,7 @@ fn main() {
     let cfg = match config::load("config.toml") {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("solar-push-server: {e}");
+            elogln!("solar-push-server: {e}");
             std::process::exit(1);
         }
     };
@@ -61,7 +62,7 @@ fn main() {
     let conn = match store::open(&cfg.db_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("solar-push-server: cannot open db {}: {e}", cfg.db_path);
+            elogln!("solar-push-server: cannot open db {}: {e}", cfg.db_path);
             std::process::exit(1);
         }
     };
@@ -73,7 +74,7 @@ fn main() {
     let state = Arc::new(Mutex::new({
         let c = conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = store::load_today(&c, &today).unwrap_or_else(|| {
-            println!("[state] fresh day {today}");
+            logln!("[state] fresh day {today}");
             DayState::new(&today)
         });
         let hist = store::load_history(&c, &today, st.last_wh);
@@ -83,7 +84,7 @@ fn main() {
     }));
     {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
-        println!(
+        logln!(
             "[state] {} loaded: {} buckets set, peak {} W, last wh {}, {} history day(s)",
             st.date,
             st.kwh.iter().filter(|k| **k >= 0.0).count(),
@@ -109,7 +110,7 @@ fn main() {
                     OtaMode::Auto => "auto",
                     OtaMode::LogOnly => "log-only",
                 };
-                println!(
+                logln!(
                     "[ota] verified release {} ready (sha256 {}, {} bytes, {origin}, mode {mode})",
                     rel.fw,
                     rel.sha256_hex,
@@ -121,7 +122,7 @@ fn main() {
                 });
             }
             Err(e) => {
-                eprintln!("[ota] {e} — OTA unavailable this run; push stream continues")
+                elogln!("[ota] {e} — OTA unavailable this run; push stream continues")
             }
         }
     }
@@ -145,7 +146,7 @@ fn main() {
             match envoy.fetch() {
                 Ok(r) => {
                     if consecutive_failures > 0 {
-                        println!(
+                        logln!(
                             "[poll] recovered after {consecutive_failures} consecutive failed poll(s)"
                         );
                         consecutive_failures = 0;
@@ -167,12 +168,12 @@ fn main() {
                     let c = conn.lock().unwrap_or_else(|e| e.into_inner());
                     let saved = store::save_today(&c, &st);
                     if let Err(e) = &saved {
-                        eprintln!("[poll] db save failed: {e}");
+                        elogln!("[poll] db save failed: {e}");
                     }
                     let hist = store::load_history(&c, &lp.date, st.last_wh);
                     st.history_days_kwh = hist.days_kwh;
                     st.history_weeks_kwh = hist.weeks_kwh;
-                    println!(
+                    logln!(
                         "[poll] {} W, {} Wh today, {} Wh 7d ({:?})",
                         r.watts_now,
                         r.wh_today,
@@ -193,15 +194,15 @@ fn main() {
                 }
                 Err(e) => {
                     consecutive_failures += 1;
-                    eprintln!(
+                    elogln!(
                         "[poll] Envoy poll failed — serving cached state \
                          (consecutive failures: {consecutive_failures})"
                     );
                     for line in e.lines() {
-                        eprintln!("[poll]   {line}");
+                        elogln!("[poll]   {line}");
                     }
                     if consecutive_failures % 10 == 0 {
-                        eprintln!(
+                        elogln!(
                             "[poll] WARNING: {consecutive_failures} consecutive Envoy polls \
                              failed; the board is still being served cached data"
                         );
@@ -233,19 +234,19 @@ fn main() {
     let listener = match TcpListener::bind(("0.0.0.0", cfg.listen_port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!(
+            elogln!(
                 "solar-push-server: cannot bind 0.0.0.0:{}: {e}",
                 cfg.listen_port
             );
             std::process::exit(1);
         }
     };
-    println!(
+    logln!(
         "[push] listening on 0.0.0.0:{} (board: PUSH_SERVER_HOST/PORT in secrets.h)",
         cfg.listen_port
     );
     if let Err(e) = serve_with_ota(listener, state, ota_serve) {
-        eprintln!("[push] accept loop failed: {e}");
+        elogln!("[push] accept loop failed: {e}");
         std::process::exit(1);
     }
 }
@@ -262,7 +263,7 @@ fn resync_cli(args: &[String]) -> i32 {
     let url = std::env::var("REMOTE_URL").ok().filter(|u| !u.trim().is_empty());
     let token = std::env::var("PUSH_TOKEN").ok().filter(|t| !t.trim().is_empty());
     let (Some(url), Some(token)) = (url, token) else {
-        eprintln!(
+        elogln!(
             "resync: REMOTE_URL and PUSH_TOKEN must both be set in the environment — \
              no destination, nothing was pushed"
         );
@@ -272,35 +273,35 @@ fn resync_cli(args: &[String]) -> i32 {
     let cfg = match config::load("config.toml") {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("solar-push-server: {e}");
+            elogln!("solar-push-server: {e}");
             return 1;
         }
     };
     let conn = match store::open(&cfg.db_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("solar-push-server: cannot open db {}: {e}", cfg.db_path);
+            elogln!("solar-push-server: cannot open db {}: {e}", cfg.db_path);
             return 1;
         }
     };
     let (start, end) = match resync::resolve(&conn, &target) {
         Ok(Some(range)) => range,
         Ok(None) => {
-            println!("[resync] no local day rows in SQLite — nothing to push");
+            logln!("[resync] no local day rows in SQLite — nothing to push");
             return 0;
         }
         Err(e) => {
-            eprintln!("solar-push-server: {e}");
+            elogln!("solar-push-server: {e}");
             return 1;
         }
     };
     match resync::run(&conn, start, end, url.trim(), token.trim()) {
         Ok(summary) => {
-            println!("{}", resync::format_summary(&start, &end, &summary));
+            logln!("{}", resync::format_summary(&start, &end, &summary));
             resync::exit_code(&summary)
         }
         Err(e) => {
-            eprintln!("solar-push-server: {e}");
+            elogln!("solar-push-server: {e}");
             1
         }
     }
@@ -319,14 +320,14 @@ fn resync_target(args: &[String]) -> Result<Option<ResyncTarget>, ()> {
             match NaiveDate::parse_from_str(val, "%Y-%m-%d") {
                 Ok(from) => Ok(Some(ResyncTarget::From { from })),
                 Err(_) => {
-                    eprintln!("resync: --from expects YYYY-MM-DD, got '{val}'");
+                    elogln!("resync: --from expects YYYY-MM-DD, got '{val}'");
                     Err(())
                 }
             }
         }
         [flag] if flag == "--full" => Ok(Some(ResyncTarget::Full)),
         _ => {
-            eprintln!("resync: expected exactly one of --from YYYY-MM-DD or --full");
+            elogln!("resync: expected exactly one of --from YYYY-MM-DD or --full");
             eprintln!("{RESYNC_HELP}");
             Err(())
         }

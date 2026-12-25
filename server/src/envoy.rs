@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::elogln;
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Pcu {
@@ -225,7 +227,7 @@ impl EnvoyClient {
         use std::sync::atomic::Ordering;
 
         if !self.curl_fallback_warned.swap(true, Ordering::Relaxed) {
-            eprintln!("[envoy] macOS local-network block detected; retrying via /usr/bin/curl");
+            elogln!("[envoy] macOS local-network block detected; retrying via /usr/bin/curl");
         }
 
         let config = curl_config(&self.host, &self.token);

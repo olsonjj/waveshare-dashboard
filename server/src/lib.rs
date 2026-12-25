@@ -7,6 +7,7 @@ pub mod clock;
 pub mod config;
 pub mod contract;
 pub mod envoy;
+pub mod logging;
 pub mod ota;
 pub mod push;
 pub mod remote_push;
