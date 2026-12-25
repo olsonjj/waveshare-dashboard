@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::buckets::{self, DayState};
 use crate::clock::local_parts;
 use crate::contract::ScreenState;
+use crate::{elogln, logln};
 use crate::ota::{
     identity_mismatch_log, BoardLine, CachedRelease, OtaEngine, OtaParams, SharedBackoff,
 };
@@ -105,7 +106,7 @@ pub fn serve_with_ota(
                     match *p {
                         Some((armed_at, _)) if armed_at.elapsed() < OTA_PUSH_PAUSE_TIMEOUT => true,
                         Some((armed_at, _)) => {
-                            println!(
+                            logln!(
                                 "[ota] install pause expired after {:?} without done/rejected — resuming screen pushes",
                                 armed_at.elapsed()
                             );
@@ -153,7 +154,7 @@ pub fn serve_with_ota(
         // a half-open client would otherwise block write_all forever
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         stream.set_nodelay(true)?; // 1 s cadence makes Nagle moot; keep latency tight
-        println!("[push] board connected from {peer}");
+        logln!("[push] board connected from {peer}");
 
         let conn: SharedConn = Arc::new(Mutex::new(stream));
         next_conn_id += 1;
@@ -172,7 +173,7 @@ pub fn serve_with_ota(
             {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!(
+                    elogln!(
                         "[push] board {peer}: socket clone failed ({e}) — connection dropped"
                     );
                     continue;
@@ -267,7 +268,7 @@ fn board_reader(
         let parsed = match crate::ota::parse_board_line(&line) {
             Ok(p) => p,
             Err(e) => {
-                println!("[ota] ignoring malformed board line from {peer}: {e}");
+                logln!("[ota] ignoring malformed board line from {peer}: {e}");
                 continue;
             }
         };
@@ -277,7 +278,7 @@ fn board_reader(
                 let mut expected = done_fw.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(exp) = expected.as_deref() {
                     match identity_mismatch_log(exp, &h.fw) {
-                        Some(log) => println!("{log}"),
+                        Some(log) => logln!("{log}"),
                         None => *expected = None, // expectation met: clear it
                     }
                 }
@@ -299,7 +300,7 @@ fn board_reader(
         if engine.awaiting_final_status() {
             let mut p = push_pause.lock().unwrap_or_else(|e| e.into_inner());
             if p.is_none() {
-                println!(
+                logln!(
                     "[ota] install phase: pausing 1 s screen pushes until done/rejected (bounded at {OTA_PUSH_PAUSE_TIMEOUT:?})"
                 );
                 *p = Some((Instant::now(), conn_id));
@@ -316,7 +317,7 @@ fn board_reader(
                         return; // the board is gone; stop driving it
                     }
                 }
-                crate::ota::OtaEvent::Log(s) => println!("{s}"),
+                crate::ota::OtaEvent::Log(s) => logln!("{s}"),
             }
         }
 

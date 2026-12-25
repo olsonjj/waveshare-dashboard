@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::buckets::{DayState, N_BUCKETS};
+use crate::{elogln, logln};
 
 pub const INGEST_PATH: &str = "/ingest";
 
@@ -408,7 +409,7 @@ impl RemotePusher {
             if self.closeout_date.is_none() {
                 if let Some(p) = &self.snapshot {
                     if p.date != cur.pushed_date() {
-                        println!(
+                        logln!(
                             "[remote] midnight closeout armed for {} (live day is already {})",
                             p.date, cur.pushed_date()
                         );
@@ -423,7 +424,7 @@ impl RemotePusher {
         };
         // missing/corrupt old row: refuse to block the current day forever
         let Some(old) = load_old(&date) else {
-            eprintln!(
+            elogln!(
                 "[remote] closeout {date}: saved SQLite row missing or corrupt — dropping the \
                  closeout so the current day is never blocked; a manual resync can backfill it"
             );
@@ -434,7 +435,7 @@ impl RemotePusher {
         // diff of the old day's FINAL saved state against the last push
         let closeout = self.prepare(&old);
         if closeout.is_no_op() {
-            println!(
+            logln!(
                 "[remote] closeout {date}: final saved state matches the last push — dropped \
                  without consuming an attempt; the current day continues normally"
             );
@@ -484,7 +485,7 @@ impl RemotePusher {
             Some(t) => {
                 if !self.defer_logged {
                     self.defer_logged = true;
-                    println!(
+                    logln!(
                         "[remote] change pending — push deferred until {}s have elapsed since \
                          the last attempt ({}s so far; REMOTE_PUSH_INTERVAL_S = {}s)",
                         self.min_interval.as_secs(),
@@ -514,7 +515,7 @@ impl RemotePusher {
         let body = match serde_json::to_string(&prep.batch) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("[remote] batch serialization failed: {e}");
+                elogln!("[remote] batch serialization failed: {e}");
                 return false;
             }
         };
@@ -538,7 +539,7 @@ impl RemotePusher {
                         self.closeout_date = None;
                     }
                     let dates: Vec<&str> = prep.batch.days.iter().map(|d| d.date.as_str()).collect();
-                    println!(
+                    logln!(
                         "[remote] pushed {} row(s) for {} ({attempt} attempt(s), {:?})",
                         prep.batch.rows.len(),
                         dates.join("+"),
@@ -549,9 +550,9 @@ impl RemotePusher {
                 Ok(resp) => err = format!("HTTP {}", resp.status()),
                 Err(e) => err = describe_send_error(&e),
             }
-            eprintln!("[remote] push attempt {attempt}/{PUSH_ATTEMPTS} failed: {err}");
+            elogln!("[remote] push attempt {attempt}/{PUSH_ATTEMPTS} failed: {err}");
         }
-        eprintln!(
+        elogln!(
             "[remote] push failed after {PUSH_ATTEMPTS} attempts: {err} — deferring to the next poll cycle"
         );
         false
@@ -572,11 +573,11 @@ fn from_vars(
             push_interval_var(interval),
         )),
         (None, None) => {
-            println!("[remote] REMOTE_URL/PUSH_TOKEN unset — remote history push disabled");
+            logln!("[remote] REMOTE_URL/PUSH_TOKEN unset — remote history push disabled");
             None
         }
         _ => {
-            eprintln!(
+            elogln!(
                 "[remote] REMOTE_URL and PUSH_TOKEN must both be set — remote history push disabled"
             );
             None
@@ -595,14 +596,14 @@ fn push_interval_var(raw: Option<&str>) -> Duration {
     let raw = raw.trim();
     match raw.parse::<u64>() {
         Ok(0) => {
-            eprintln!(
+            elogln!(
                 "[remote] REMOTE_PUSH_INTERVAL_S=0 would push every poll — clamped to \
                  {MIN_PUSH_INTERVAL_S}s"
             );
             Duration::from_secs(MIN_PUSH_INTERVAL_S)
         }
         Ok(secs) if secs < MIN_PUSH_INTERVAL_S => {
-            eprintln!(
+            elogln!(
                 "[remote] REMOTE_PUSH_INTERVAL_S={secs} is under the {MIN_PUSH_INTERVAL_S}s poll \
                  floor — clamped to {MIN_PUSH_INTERVAL_S}s"
             );
@@ -610,7 +611,7 @@ fn push_interval_var(raw: Option<&str>) -> Duration {
         }
         Ok(secs) => Duration::from_secs(secs),
         Err(_) => {
-            eprintln!(
+            elogln!(
                 "[remote] REMOTE_PUSH_INTERVAL_S={raw:?} is not an unsigned seconds integer — \
                  using the {DEFAULT_PUSH_INTERVAL_S}s default"
             );
