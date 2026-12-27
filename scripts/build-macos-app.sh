@@ -22,16 +22,19 @@ identity=$(security find-identity -v -p codesigning 2>/dev/null \
     exit 1
 }
 
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/solar-push-server-bin"
 cp "$PLIST_SRC" "$APP/Contents/Info.plist"
 
-# The app executable is a launcher so both LaunchServices (`open`) and
-# launchd start with server/ as the working directory.
-cat > "$APP/Contents/MacOS/solar-push-server" <<LAUNCHER
+# Keep the checkout path as data, not shell source, so $, backticks, and
+# quotes are not reinterpreted when the launcher runs.
+printf '%s\n' "$ROOT" > "$APP/Contents/Resources/repo-root"
+cat > "$APP/Contents/MacOS/solar-push-server" <<'LAUNCHER'
 #!/bin/sh
+set -eu
+ROOT="$(cat "$(dirname "$0")/../Resources/repo-root")"
 cd "$ROOT/server"
-exec "\$(dirname "\$0")/solar-push-server-bin"
+exec "$(dirname "$0")/solar-push-server-bin" "$@"
 LAUNCHER
 chmod +x "$APP/Contents/MacOS/solar-push-server"
 

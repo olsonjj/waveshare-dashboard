@@ -89,11 +89,8 @@ service-status:
 # Open the app once so macOS can register Local Network access. Approve
 # the prompt if it appears, then restart the background service.
 service-authorize: service-stop
-    @echo "[service] opening Solar Push Server — approve Local Network access if prompted"
-    @open -g -j -a "{{app_bundle}}"
-    @sleep 5
-    -@pkill -f "{{app_bundle}}/Contents/MacOS/solar-push-server-bin"
-    @sleep 1
+    @chmod +x scripts/authorize-macos-app.sh
+    @scripts/authorize-macos-app.sh "{{app_bundle}}"
     just service-start
 
 # Stop the service and remove its installed plist and app bundle.

@@ -86,7 +86,17 @@ Host service (macOS):
 gitignored and never committed. The service creates and maintains
 `server/data/solar.db` (today's buckets).
 
-For a long-running background service on macOS:
+For a long-running background service on macOS, the login keychain needs a
+**Developer ID Application** signing identity so the app bundle has a stable
+identity macOS can grant Local Network access. Check with:
+
+    security find-identity -v -p codesigning
+
+Create one from Xcode > Settings > Accounts > Manage Certificates (or the
+Apple Developer portal) if it is absent; `just service-install` stops with a
+clear error rather than installing an app macOS cannot identify.
+
+Then:
 
     just service-install   # build release, install LaunchAgent, start now
     just logs              # follow stdout/stderr; Ctrl-C stops tail only
