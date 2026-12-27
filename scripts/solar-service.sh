@@ -14,4 +14,7 @@ if [ -f "$ROOT/.env" ]; then
     set +a
 fi
 
-exec ./target/release/solar-push-server
+# Run the identified app-bundle executable. macOS Local Network privacy
+# associates the permission with the bundle, not the ad-hoc-signed Rust
+# binary under target/release.
+exec "/Applications/Solar Push Server.app/Contents/MacOS/solar-push-server"
