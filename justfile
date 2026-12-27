@@ -13,6 +13,7 @@ repo_root := justfile_directory()
 export SOLAR_REPO_ROOT := repo_root
 service_label := "com.johnolson.waveshare-solar"
 service_plist := env_var("HOME") + "/Library/LaunchAgents/" + service_label + ".plist"
+app_bundle := "/Applications/Solar Push Server.app"
 
 # Run the push server in the foreground for development (Ctrl-C to stop).
 # Stops the launchd service first so the two never share SQLite or the TCP
@@ -46,9 +47,12 @@ build-release:
 # binary is rebuilt first so the service never runs stale code by accident.
 service-install: build-release service-stop
     @mkdir -p server/data/logs "$HOME/Library/LaunchAgents"
-    @chmod +x scripts/solar-service.sh
+    @chmod +x scripts/solar-service.sh scripts/build-macos-app.sh
+    @scripts/build-macos-app.sh "{{app_bundle}}"
     @cp launchd/{{service_label}}.plist.in "{{service_plist}}"
-    @plutil -replace ProgramArguments.0 -string "$SOLAR_REPO_ROOT/scripts/solar-service.sh" "{{service_plist}}"
+    @plutil -remove ProgramArguments "{{service_plist}}"
+    @plutil -insert ProgramArguments -array "{{service_plist}}"
+    @plutil -insert ProgramArguments.0 -string "$SOLAR_REPO_ROOT/scripts/solar-service.sh" "{{service_plist}}"
     @plutil -replace WorkingDirectory -string "$SOLAR_REPO_ROOT/server" "{{service_plist}}"
     @plutil -replace StandardOutPath -string "$SOLAR_REPO_ROOT/server/data/logs/server.out.log" "{{service_plist}}"
     @plutil -replace StandardErrorPath -string "$SOLAR_REPO_ROOT/server/data/logs/server.err.log" "{{service_plist}}"
@@ -60,6 +64,8 @@ service-install: build-release service-stop
 service-start:
     @test -f "{{service_plist}}" || { \
         echo "[service] not installed — run: just service-install" >&2; exit 1; }
+    @test -x "{{app_bundle}}/Contents/MacOS/solar-push-server" || { \
+        echo "[service] app bundle missing — run: just service-install" >&2; exit 1; }
     @if ! launchctl print "gui/$(id -u)/{{service_label}}" >/dev/null 2>&1; then \
         launchctl bootstrap "gui/$(id -u)" "{{service_plist}}"; \
     elif launchctl print "gui/$(id -u)/{{service_label}}" | grep -q "state = running"; then \
@@ -80,9 +86,20 @@ service-restart: service-stop service-start
 service-status:
     @launchctl print "gui/$(id -u)/{{service_label}}"
 
-# Stop the service and remove its installed plist.
+# Open the app once so macOS can register Local Network access. Approve
+# the prompt if it appears, then restart the background service.
+service-authorize: service-stop
+    @echo "[service] opening Solar Push Server — approve Local Network access if prompted"
+    @open -g -j -a "{{app_bundle}}"
+    @sleep 5
+    -@pkill -f "{{app_bundle}}/Contents/MacOS/solar-push-server-bin"
+    @sleep 1
+    just service-start
+
+# Stop the service and remove its installed plist and app bundle.
 service-uninstall: service-stop
     @rm -f "{{service_plist}}"
+    @rm -rf "{{app_bundle}}"
     @echo "[service] uninstalled"
 
 # Watch the launchd service logs. Ctrl-C stops tail, not the service.

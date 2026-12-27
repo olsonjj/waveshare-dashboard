@@ -56,8 +56,9 @@ server/             Rust push service (`just run`)
 ├── config.example.toml   template for the gitignored config.toml
 └── data/           solar.db — today's buckets (gitignored runtime state)
 
-scripts/            launchd service launcher (loads root .env)
+scripts/            launchd launcher + macOS app-bundle builder
 launchd/            LaunchAgent plist template (macOS background service)
+macos/              Info.plist for the signed Solar Push Server app bundle
 
 firmware/            PlatformIO project for the board
 ├── platformio.ini   board config: 16 MB flash, OPI PSRAM, 921600-baud console
@@ -92,7 +93,13 @@ For a long-running background service on macOS:
     just service-status    # launchd state + pid
 
 The agent lives at `~/Library/LaunchAgents/` and starts the server at login,
-restarting it if it exits. Logs are `server/data/logs/server.out.log` and
+restarting it if it exits. `just service-install` also builds the signed app
+`/Applications/Solar Push Server.app`; macOS Local Network privacy only
+reliably permits an identified app bundle to reach the Envoy. If the logs
+show `No route to host`, run `just service-authorize` and approve **Solar
+Push Server** in System Settings > Privacy & Security > Local Network, then
+rerun `just service-restart`. Rerun `just service-install` after code changes
+to rebuild and reinstall the app. Logs are `server/data/logs/server.out.log` and
 `server.err.log`. Use `just service-stop` / `just service-start` to pause and
 resume it, or `just service-uninstall` to remove it. `just run` stops the
 background service first, so the two never compete for SQLite or the listen
@@ -100,7 +107,9 @@ port; run `just service-start` when you return to background operation.
 
 On macOS, the Envoy poller retries through Apple's `/usr/bin/curl` if the
 system's Local Network filter blocks the server process (the token is
-passed to curl on stdin). reqwest remains the primary HTTP path.
+passed to curl on stdin). reqwest remains the primary HTTP path. The
+background service's app-bundle identity needs Local Network permission;
+without it, both reqwest and the curl child can fail with `No route to host`.
 
 Board firmware:
 
